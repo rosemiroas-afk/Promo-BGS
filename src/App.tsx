@@ -1,0 +1,1068 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  Clock,
+  Download,
+  ExternalLink,
+  Menu,
+  Radar,
+  RefreshCw,
+  Search,
+  SearchCheck,
+  Store,
+  X,
+} from 'lucide-react';
+import { AnomalyDetailDrawer } from './components/AnomalyDetailDrawer.tsx';
+import { AuditPanel } from './components/AuditPanel.tsx';
+import { HistoryView } from './components/HistoryView.tsx';
+import { StoresDirectory } from './components/StoresDirectory.tsx';
+import { CATEGORIES, STORES } from './constants/stores.ts';
+import type {
+  CategoryId,
+  ProductAnomaly,
+  ScanResponsePayload,
+  StoreId,
+  VerificationStatus,
+} from './types.ts';
+import { escapeCsvCell, formatBRL, formatDateTimeBR, formatTimeBR } from './utils/formatters.ts';
+
+type ActiveTab = 'scan' | 'audit' | 'history' | 'stores';
+type ResultScope = 'anomalies' | 'references';
+type SortOption = 'discount_desc' | 'price_asc' | 'savings_desc';
+type SeverityFilter = 'all' | 'bug_provavel' | 'abaixo_mercado' | 'confirmado';
+
+const HISTORY_STORAGE_KEY = 'radar_bugs_manual_history_v1';
+const MAX_HISTORY_ENTRIES = 20;
+
+const DISCOUNT_THRESHOLDS = [35, 45, 60];
+
+const TAB_TITLES: Record<ActiveTab, string> = {
+  scan: 'Varredura Manual',
+  audit: 'Auditar Anúncio',
+  history: 'Histórico do Dia',
+  stores: 'Diretório de Lojas',
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('scan');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Manual scan form state
+  const [selectedStores, setSelectedStores] = useState<StoreId[]>(
+    STORES.map((s) => s.id),
+  );
+  const [category, setCategory] = useState<CategoryId>('all');
+  const [query, setQuery] = useState('');
+  const [minDiscountPercent, setMinDiscountPercent] = useState<number>(45);
+
+  // Scan execution state
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [currentScan, setCurrentScan] = useState<ScanResponsePayload | null>(null);
+
+  // Local manual history (persisted across sessions, strictly user-triggered)
+  const [history, setHistory] = useState<ScanResponsePayload[]>(() => {
+    try {
+      const saved = localStorage.getItem(HISTORY_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (entry): entry is ScanResponsePayload =>
+              Boolean(entry) &&
+              typeof entry.scanId === 'string' &&
+              typeof entry.scannedAt === 'string' &&
+              Array.isArray(entry.anomalies) &&
+              Array.isArray(entry.references) &&
+              Array.isArray(entry.storesScanned),
+          );
+        }
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return [];
+  });
+
+  // Table filtering & inspection state
+  const [resultScope, setResultScope] = useState<ResultScope>('anomalies');
+  const [tableSearch, setTableSearch] = useState('');
+  const [storeFilter, setStoreFilter] = useState<StoreId | 'all'>('all');
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
+  const [sortBy, setSortBy] = useState<SortOption>('discount_desc');
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+    } catch {
+      // ignore storage quota error
+    }
+  }, [history]);
+
+  function toggleStore(storeId: StoreId) {
+    setSelectedStores((prev) =>
+      prev.includes(storeId)
+        ? prev.filter((id) => id !== storeId)
+        : [...prev, storeId],
+    );
+  }
+
+  async function executeManualScan(overrideStores?: StoreId[], overrideQuery?: string) {
+    const storesToUse = overrideStores ?? selectedStores;
+    const queryToUse = overrideQuery !== undefined ? overrideQuery : query;
+
+    if (storesToUse.length === 0 || isScanning) return;
+
+    setIsScanning(true);
+    setScanError(null);
+    setSelectedItemId(null);
+
+    try {
+      const response = await fetch('/api/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stores: storesToUse,
+          category,
+          query: queryToUse.trim(),
+          minDiscountPercent,
+        }),
+      });
+
+      const rawText = await response.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          data?.error ||
+            'Servidor de varredura indisponível. Verifique se o backend Node.js está em execução.',
+        );
+      }
+
+      if (!data || !Array.isArray(data.anomalies)) {
+        throw new Error('Resposta inválida recebida do servidor de varredura.');
+      }
+
+      const payload = data as ScanResponsePayload;
+      setCurrentScan(payload);
+      setResultScope(
+        payload.anomalies.length === 0 && payload.references.length > 0
+          ? 'references'
+          : 'anomalies',
+      );
+      setStoreFilter('all');
+      setSeverityFilter('all');
+      setTableSearch('');
+
+      setHistory((prev) => [payload, ...prev].slice(0, MAX_HISTORY_ENTRIES));
+    } catch (err: any) {
+      setScanError(
+        err?.message || 'Erro de conexão ao executar a varredura nas lojas.',
+      );
+    } finally {
+      setIsScanning(false);
+    }
+  }
+
+  function handleFormSubmit(e: FormEvent) {
+    e.preventDefault();
+    executeManualScan();
+  }
+
+  function handleScanSingleStore(storeId: StoreId, quickQuery: string) {
+    setSelectedStores([storeId]);
+    setQuery(quickQuery);
+    setActiveTab('scan');
+    executeManualScan([storeId], quickQuery);
+  }
+
+  function handleUpdateItemStatus(itemId: string, status: VerificationStatus) {
+    if (!currentScan) return;
+
+    const updateList = (list: ProductAnomaly[]) =>
+      list.map((item) =>
+        item.id === itemId ? { ...item, verificationStatus: status } : item,
+      );
+
+    const updatedScan: ScanResponsePayload = {
+      ...currentScan,
+      anomalies: updateList(currentScan.anomalies),
+      references: updateList(currentScan.references),
+    };
+
+    setCurrentScan(updatedScan);
+    setHistory((prev) =>
+      prev.map((h) => (h.scanId === updatedScan.scanId ? updatedScan : h)),
+    );
+  }
+
+  function handleExportCsv() {
+    if (!currentScan) return;
+    const rowsToExport = [...currentScan.anomalies, ...currentScan.references];
+    if (rowsToExport.length === 0) return;
+
+    const headers = [
+      'Produto',
+      'Categoria',
+      'Loja',
+      'Preco_Encontrado_BRL',
+      'Media_Mercado_BRL',
+      'Desconto_Percent',
+      'Economia_BRL',
+      'Classificacao',
+      'Status_Auditoria',
+      'Motivo',
+      'Link',
+    ];
+
+    const lines = [
+      headers.join(','),
+      ...rowsToExport.map((item) =>
+        [
+          escapeCsvCell(item.productName),
+          escapeCsvCell(item.category),
+          escapeCsvCell(item.storeName),
+          item.foundPrice.toFixed(2),
+          item.marketAveragePrice.toFixed(2),
+          item.discountPercent,
+          item.savingsAmount.toFixed(2),
+          escapeCsvCell(item.severity),
+          escapeCsvCell(item.verificationStatus),
+          escapeCsvCell(item.reason),
+          escapeCsvCell(item.productUrl),
+        ].join(','),
+      ),
+    ];
+
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `varredura-precos-${currentScan.scannedAt.slice(0, 16).replace(/[:T]/g, '-')}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
+  const activeItemsList = useMemo(() => {
+    if (!currentScan) return [];
+    const base =
+      resultScope === 'anomalies' ? currentScan.anomalies : currentScan.references;
+
+    return base
+      .filter((item) => {
+        if (storeFilter !== 'all' && item.storeId !== storeFilter) return false;
+        if (severityFilter === 'bug_provavel' && item.severity !== 'bug_provavel')
+          return false;
+        if (
+          severityFilter === 'abaixo_mercado' &&
+          item.severity !== 'abaixo_mercado'
+        )
+          return false;
+        if (
+          severityFilter === 'confirmado' &&
+          item.verificationStatus !== 'confirmado'
+        )
+          return false;
+
+        if (tableSearch.trim()) {
+          const term = tableSearch.trim().toLowerCase();
+          return (
+            item.productName.toLowerCase().includes(term) ||
+            item.storeName.toLowerCase().includes(term) ||
+            item.category.toLowerCase().includes(term)
+          );
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'price_asc') return a.foundPrice - b.foundPrice;
+        if (sortBy === 'savings_desc') return b.savingsAmount - a.savingsAmount;
+        return b.discountPercent - a.discountPercent;
+      });
+  }, [currentScan, resultScope, storeFilter, severityFilter, tableSearch, sortBy]);
+
+  const selectedItem = useMemo(() => {
+    if (!currentScan || !selectedItemId) return null;
+    return (
+      currentScan.anomalies.find((i) => i.id === selectedItemId) ??
+      currentScan.references.find((i) => i.id === selectedItemId) ??
+      null
+    );
+  }, [currentScan, selectedItemId]);
+
+  const highestDiscount = useMemo(() => {
+    if (!currentScan || currentScan.anomalies.length === 0) return 0;
+    return currentScan.anomalies.reduce(
+      (max, item) => Math.max(max, item.discountPercent),
+      0,
+    );
+  }, [currentScan]);
+
+  const navItems: Array<{ id: ActiveTab; label: string; icon: typeof Radar }> = [
+    { id: 'scan', label: 'Varredura Manual', icon: Radar },
+    { id: 'audit', label: 'Auditar Anúncio', icon: SearchCheck },
+    { id: 'history', label: 'Histórico do Dia', icon: Clock },
+    { id: 'stores', label: 'Diretório de Lojas', icon: Store },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 lg:flex">
+      {/* Mobile Sidebar Overlay */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-900/30 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Left Sidebar Navigation */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-slate-200 bg-white transition-transform duration-150 lg:static lg:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="flex h-16 items-center justify-between border-b border-slate-200 px-6">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab('scan');
+              setMobileMenuOpen(false);
+            }}
+            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          >
+            Radar de Bugs
+          </a>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Fechar menu"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 lg:hidden"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <nav className="flex-1 space-y-1 px-3 py-4" aria-label="Navegação principal">
+          {navItems.map((nav) => {
+            const Icon = nav.icon;
+            const isActive = activeTab === nav.id;
+            return (
+              <button
+                key={nav.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(nav.id);
+                  setMobileMenuOpen(false);
+                }}
+                className={`flex min-h-[42px] w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  isActive
+                    ? 'bg-slate-100 text-slate-900'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${
+                    isActive ? 'text-blue-700' : 'text-slate-400'
+                  }`}
+                />
+                <span>{nav.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-slate-200 px-6 py-4">
+          <p className="text-xs font-medium text-slate-700">Operação 100% Manual</p>
+          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+            Nenhuma varredura automática é executada em segundo plano. A busca ocorre somente quando você aciona o botão.
+          </p>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Bar */}
+        <header className="flex h-16 items-center justify-between gap-8 border-b border-slate-200 bg-white px-4 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Abrir menu lateral"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 lg:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="hidden text-slate-500 sm:inline whitespace-nowrap">
+                Radar de Bugs
+              </span>
+              <span className="hidden text-slate-300 sm:inline" aria-hidden="true">
+                /
+              </span>
+              <h1 className="truncate font-semibold text-slate-900">
+                {TAB_TITLES[activeTab]}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {activeTab === 'scan' &&
+              currentScan &&
+              currentScan.anomalies.length + currentScan.references.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" />
+                  <span>Exportar CSV</span>
+                </button>
+              )}
+
+            {activeTab === 'scan' && (
+              <button
+                type="button"
+                onClick={() => executeManualScan()}
+                disabled={isScanning || selectedStores.length === 0}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+              >
+                <Radar className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {isScanning ? 'Varrendo Lojas...' : 'Iniciar Varredura Manual'}
+                </span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Main Viewport */}
+        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
+          {activeTab === 'scan' && (
+            <div className="space-y-6">
+              {/* Scan Configuration Surface */}
+              <form
+                onSubmit={handleFormSubmit}
+                className="rounded-lg border border-slate-200 bg-white p-6"
+              >
+                <div className="flex flex-col justify-between gap-2 border-b border-slate-100 pb-4 sm:flex-row sm:items-center">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">
+                      Parâmetros da Varredura Manual
+                    </h2>
+                    <p className="mt-0.5 text-sm text-slate-600">
+                      Selecione os varejistas, defina o foco e acione a verificação sob demanda na web.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedStores(STORES.map((s) => s.id))}
+                      className="font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Selecionar Todas
+                    </button>
+                    <span className="text-slate-300" aria-hidden="true">
+                      /
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedStores([])}
+                      className="font-medium text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                </div>
+
+                {/* Store Toggles */}
+                <div className="mt-4">
+                  <span className="block text-xs font-medium text-slate-700">
+                    Varejistas Alvo ({selectedStores.length} de {STORES.length} selecionados)
+                  </span>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {STORES.map((store) => {
+                      const active = selectedStores.includes(store.id);
+                      return (
+                        <button
+                          key={store.id}
+                          type="button"
+                          onClick={() => toggleStore(store.id)}
+                          aria-pressed={active}
+                          className={`inline-flex min-h-[40px] items-center rounded-lg border px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                            active
+                              ? 'border-blue-700 bg-blue-50 text-blue-900'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                          }`}
+                        >
+                          {store.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Category, Query & Discount Threshold */}
+                <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-12">
+                  <div className="md:col-span-3">
+                    <label
+                      htmlFor="scan-category"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Categoria
+                    </label>
+                    <select
+                      id="scan-category"
+                      value={category}
+                      onChange={(e) => setCategory(e.target.value as CategoryId)}
+                      className="mt-1.5 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    >
+                      {CATEGORIES.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-5">
+                    <label
+                      htmlFor="scan-query"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Produto específico ou termo (opcional)
+                    </label>
+                    <div className="relative mt-1.5">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <input
+                        id="scan-query"
+                        type="text"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="Ex: RTX 4070, iPhone 15, Geladeira... (vazio = geral)"
+                        className="h-10 w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <span className="block text-xs font-medium text-slate-700">
+                      Desvio mínimo abaixo do mercado
+                    </span>
+                    <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
+                      {DISCOUNT_THRESHOLDS.map((pct) => {
+                        const active = minDiscountPercent === pct;
+                        return (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => setMinDiscountPercent(pct)}
+                            className={`h-8 rounded-md font-mono text-xs font-medium tabular-nums whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                              active
+                                ? 'bg-white text-slate-900 shadow-sm'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            ≥ {pct}%
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex flex-col justify-between gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
+                  <p className="text-xs text-slate-500">
+                    Compara preços encontrados nos sites com a média atual de mercado no Brasil e sinaliza possíveis bugs de valor.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={isScanning || selectedStores.length === 0}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-6 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                  >
+                    <Radar className="h-4 w-4 shrink-0" />
+                    <span>
+                      {isScanning
+                        ? 'Executando Varredura na Web...'
+                        : 'Iniciar Varredura Manual'}
+                    </span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Error Banner */}
+              {scanError && (
+                <div className="flex flex-col justify-between gap-4 rounded-lg border border-red-200 bg-red-50 px-5 py-4 sm:flex-row sm:items-center">
+                  <div>
+                    <p className="text-sm font-semibold text-red-900">
+                      Não foi possível concluir a varredura
+                    </p>
+                    <p className="mt-0.5 text-xs text-red-700">{scanError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => executeManualScan()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-red-300 bg-white px-4 py-2 text-xs font-medium text-red-800 whitespace-nowrap shrink-0 hover:bg-red-100"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                    <span>Tentar Novamente</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Loading Skeleton State */}
+              {isScanning && (
+                <div className="rounded-lg border border-slate-200 bg-white">
+                  <div className="border-b border-slate-200 px-6 py-4">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Varrendo {selectedStores.length}{' '}
+                      {selectedStores.length === 1 ? 'loja' : 'lojas'} na internet...
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Consultando listagens recentes e comparando com valores médios de mercado. Isso leva alguns segundos.
+                    </p>
+                  </div>
+                  <div className="divide-y divide-slate-100 px-6 py-2">
+                    {Array.from({ length: 5 }).map((_, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between gap-4 py-4 animate-pulse"
+                      >
+                        <div className="space-y-2">
+                          <div className="h-4 w-72 rounded bg-slate-200" />
+                          <div className="h-3 w-44 rounded bg-slate-100" />
+                        </div>
+                        <div className="flex items-center gap-6">
+                          <div className="h-4 w-24 rounded bg-slate-200" />
+                          <div className="h-4 w-16 rounded bg-slate-200" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Initial Empty State (Before First Manual Click) */}
+              {!isScanning && !currentScan && !scanError && (
+                <div className="rounded-lg border border-slate-200 bg-white px-6 py-12 text-center">
+                  <Radar className="mx-auto h-9 w-9 text-slate-400" />
+                  <h2 className="mt-3 text-base font-semibold text-slate-900">
+                    Pronto para sua varredura manual
+                  </h2>
+                  <p className="mx-auto mt-1.5 max-w-xl text-sm leading-relaxed text-slate-600">
+                    Quando quiser verificar preços — de manhã, à tarde ou à noite — selecione as lojas desejadas acima e clique no botão para buscar valores muito abaixo do mercado.
+                  </p>
+                  <div className="mx-auto mt-6 grid max-w-2xl grid-cols-1 gap-4 border-t border-slate-100 pt-6 text-left sm:grid-cols-3">
+                    <div>
+                      <p className="font-mono text-xs font-semibold text-slate-500">
+                        01. Lojas Alvo
+                      </p>
+                      <p className="mt-1 text-xs text-slate-600">
+                        Mercado Livre, Magalu, Casas Bahia, Ponto Frio, Kabum e Terabyte.
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-mono text-xs font-semibold text-slate-500">
+                        02. Desvio de Preço
+                      </p>
+                      <p className="mt-1 text-xs text-slate-600">
+                        Compara valores encontrados contra a média histórica de mercado.
+                      </p>
+                    </div>
+                    <div>
+                      <p className="font-mono text-xs font-semibold text-slate-500">
+                        03. Auditoria Direta
+                      </p>
+                      <p className="mt-1 text-xs text-slate-600">
+                        Links reais para você conferir vendedor, estoque e condição na loja.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Scan Results */}
+              {!isScanning && currentScan && (
+                <div className="space-y-6">
+                  {/* 4-Column Summary Strip */}
+                  <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white lg:grid-cols-4 lg:divide-y-0">
+                    <div className="p-5">
+                      <p className="text-xs text-slate-500">Anomalias Detectadas</p>
+                      <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                        {currentScan.anomalies.length}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Desconto ≥ {currentScan.minDiscountPercent}% abaixo do mercado
+                      </p>
+                    </div>
+                    <div className="p-5">
+                      <p className="text-xs text-slate-500">Maior Desconto</p>
+                      <p
+                        className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
+                          highestDiscount >= 60
+                            ? 'text-red-600'
+                            : highestDiscount > 0
+                              ? 'text-amber-700'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {highestDiscount > 0 ? `-${highestDiscount}%` : '0%'}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Desvio máximo encontrado
+                      </p>
+                    </div>
+                    <div className="p-5">
+                      <p className="text-xs text-slate-500">Lojas Consultadas</p>
+                      <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                        {currentScan.storesScanned.length} / {STORES.length}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {currentScan.references.length} preços de referência extras
+                      </p>
+                    </div>
+                    <div className="p-5">
+                      <p className="text-xs text-slate-500">Última Varredura</p>
+                      <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                        {formatTimeBR(currentScan.scannedAt)}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {formatDateTimeBR(currentScan.scannedAt)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Per-store unboxed summary line */}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                    <span className="font-medium text-slate-800">Retorno por loja:</span>
+                    {currentScan.storesScanned.map((s, idx) => (
+                      <span key={s.storeId} className="inline-flex items-center gap-2">
+                        {idx > 0 && (
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <span>
+                          {s.storeName}:{' '}
+                          <strong
+                            className={`font-mono tabular-nums ${
+                              s.status === 'erro'
+                                ? 'text-red-700'
+                                : s.itemsFound > 0
+                                  ? 'text-slate-900'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {s.status === 'erro'
+                              ? 'erro'
+                              : s.itemsFound > 0
+                                ? `${s.itemsFound} ${s.itemsFound === 1 ? 'anomalia' : 'anomalias'}`
+                                : 'sem bugs'}
+                          </strong>
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+
+                  {/* Results Data Table Container */}
+                  <div className="rounded-lg border border-slate-200 bg-white">
+                    {/* Table Header Controls & Segmented Scope */}
+                    <div className="flex flex-col justify-between gap-4 border-b border-slate-200 px-6 py-4 lg:flex-row lg:items-center">
+                      <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 self-start">
+                        <button
+                          type="button"
+                          onClick={() => setResultScope('anomalies')}
+                          className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            resultScope === 'anomalies'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Anomalias ({currentScan.anomalies.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setResultScope('references')}
+                          className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            resultScope === 'references'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Preços Abaixo da Média ({currentScan.references.length})
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative min-w-[200px] flex-1 sm:flex-none">
+                          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                          <input
+                            type="text"
+                            value={tableSearch}
+                            onChange={(e) => setTableSearch(e.target.value)}
+                            placeholder="Filtrar produto..."
+                            aria-label="Filtrar produtos encontrados"
+                            className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+
+                        <select
+                          value={storeFilter}
+                          onChange={(e) =>
+                            setStoreFilter(e.target.value as StoreId | 'all')
+                          }
+                          aria-label="Filtrar por loja"
+                          className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none"
+                        >
+                          <option value="all">Todas as Lojas</option>
+                          {STORES.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={severityFilter}
+                          onChange={(e) =>
+                            setSeverityFilter(e.target.value as SeverityFilter)
+                          }
+                          aria-label="Filtrar por classificação"
+                          className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none"
+                        >
+                          <option value="all">Todas Classificações</option>
+                          <option value="bug_provavel">Bug Provável (≥ 60%)</option>
+                          <option value="abaixo_mercado">Abaixo do Mercado</option>
+                          <option value="confirmado">Confirmados por Você</option>
+                        </select>
+
+                        <select
+                          value={sortBy}
+                          onChange={(e) => setSortBy(e.target.value as SortOption)}
+                          aria-label="Ordenar resultados"
+                          className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none"
+                        >
+                          <option value="discount_desc">Maior Desconto %</option>
+                          <option value="savings_desc">Maior Economia R$</option>
+                          <option value="price_asc">Menor Preço R$</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Table or Empty Filter State */}
+                    {activeItemsList.length === 0 ? (
+                      <div className="px-6 py-12 text-center">
+                        <p className="text-sm font-medium text-slate-900">
+                          {resultScope === 'anomalies'
+                            ? `Nenhuma anomalia com desconto ≥ ${currentScan.minDiscountPercent}% encontrada nesta varredura.`
+                            : 'Nenhum item nesta visualização com os filtros atuais.'}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {resultScope === 'anomalies' && currentScan.references.length > 0
+                            ? 'Você pode consultar a aba "Preços Abaixo da Média" ao lado ou reduzir o percentual mínimo de desvio.'
+                            : 'Tente alterar os filtros ou buscar outra categoria/termo específico.'}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-left text-sm">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                              <th className="py-3 pl-6 pr-4">Produto & Motivo</th>
+                              <th className="px-4 py-3">Loja</th>
+                              <th className="px-4 py-3 text-right">Preço Encontrado</th>
+                              <th className="px-4 py-3 text-right">Média Mercado</th>
+                              <th className="px-4 py-3 text-right">Desvio</th>
+                              <th className="py-3 pl-4 pr-6 text-right">Ações</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {activeItemsList.map((item) => {
+                              const isExtreme = item.severity === 'bug_provavel';
+                              const isDiscarded =
+                                item.verificationStatus === 'falso_positivo';
+                              const isConfirmed =
+                                item.verificationStatus === 'confirmado';
+
+                              return (
+                                <tr
+                                  key={item.id}
+                                  onClick={() => setSelectedItemId(item.id)}
+                                  className={`cursor-pointer transition-colors hover:bg-slate-50 ${
+                                    isDiscarded ? 'opacity-55' : ''
+                                  }`}
+                                >
+                                  <td className="max-w-md py-3.5 pl-6 pr-4 align-top">
+                                    <p className="font-medium text-slate-900 line-clamp-2">
+                                      {item.productName}
+                                    </p>
+                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                                      <span>{item.category}</span>
+                                      <span aria-hidden="true">·</span>
+                                      <span
+                                        className={`font-medium ${
+                                          isExtreme
+                                            ? 'text-red-700'
+                                            : item.severity === 'abaixo_mercado'
+                                              ? 'text-amber-700'
+                                              : 'text-slate-600'
+                                        }`}
+                                      >
+                                        {isExtreme
+                                          ? 'Bug Provável'
+                                          : item.severity === 'abaixo_mercado'
+                                            ? 'Abaixo do Mercado'
+                                            : 'Referência'}
+                                      </span>
+                                      {isConfirmed && (
+                                        <>
+                                          <span aria-hidden="true">·</span>
+                                          <span className="font-semibold text-emerald-700">
+                                            Confirmado
+                                          </span>
+                                        </>
+                                      )}
+                                      {isDiscarded && (
+                                        <>
+                                          <span aria-hidden="true">·</span>
+                                          <span className="text-slate-500">
+                                            Descartado
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                  </td>
+
+                                  <td className="px-4 py-3.5 align-top whitespace-nowrap">
+                                    <span className="text-sm font-medium text-slate-800">
+                                      {item.storeName}
+                                    </span>
+                                  </td>
+
+                                  <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
+                                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                                      {formatBRL(item.foundPrice)}
+                                    </span>
+                                  </td>
+
+                                  <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
+                                    <span className="font-mono text-slate-500 tabular-nums">
+                                      {formatBRL(item.marketAveragePrice)}
+                                    </span>
+                                  </td>
+
+                                  <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
+                                    <span
+                                      className={`block font-mono font-semibold tabular-nums ${
+                                        isExtreme
+                                          ? 'text-red-600'
+                                          : item.severity === 'abaixo_mercado'
+                                            ? 'text-amber-700'
+                                            : 'text-slate-700'
+                                      }`}
+                                    >
+                                      -{item.discountPercent}%
+                                    </span>
+                                    <span className="block font-mono text-xs text-slate-500 tabular-nums">
+                                      -{formatBRL(item.savingsAmount)}
+                                    </span>
+                                  </td>
+
+                                  <td
+                                    className="py-3.5 pl-4 pr-6 text-right align-top whitespace-nowrap"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <div className="inline-flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setSelectedItemId(item.id)}
+                                        className="inline-flex min-h-[36px] items-center rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                                      >
+                                        Inspecionar
+                                      </button>
+                                      <a
+                                        href={item.productUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        aria-label={`Abrir ${item.productName} na ${item.storeName}`}
+                                        className="inline-flex min-h-[36px] items-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-slate-800"
+                                      >
+                                        <span>Abrir</span>
+                                        <ExternalLink className="h-3 w-3 shrink-0" />
+                                      </a>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Verified Search Grounding Sources Footer */}
+                  {currentScan.sources.length > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-white px-6 py-4">
+                      <h3 className="text-xs font-semibold text-slate-500">
+                        Fontes Web Consultadas Nesta Varredura ({currentScan.sources.length})
+                      </h3>
+                      <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-2">
+                        {currentScan.sources.map((src) => (
+                          <a
+                            key={src.url}
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex max-w-xs items-center gap-1.5 text-xs text-blue-700 hover:underline"
+                          >
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{src.title}</span>
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'audit' && <AuditPanel />}
+
+          {activeTab === 'history' && (
+            <HistoryView
+              history={history}
+              onLoadScan={(scan) => {
+                setCurrentScan(scan);
+                setActiveTab('scan');
+              }}
+              onClearHistory={() => setHistory([])}
+              onStartNewScan={() => setActiveTab('scan')}
+            />
+          )}
+
+          {activeTab === 'stores' && (
+            <StoresDirectory onScanSingleStore={handleScanSingleStore} />
+          )}
+        </main>
+      </div>
+
+      {/* Product Detail Inspection Drawer */}
+      <AnomalyDetailDrawer
+        item={selectedItem}
+        onClose={() => setSelectedItemId(null)}
+        onUpdateStatus={handleUpdateItemStatus}
+      />
+    </div>
+  );
+}

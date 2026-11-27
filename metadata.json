@@ -1,0 +1,8 @@
+{
+  "name": "Remix Radar de Bugs",
+  "description": "Painel de varredura manual para identificar produtos com bugs de preço e valores muito abaixo do mercado em grandes varejistas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
