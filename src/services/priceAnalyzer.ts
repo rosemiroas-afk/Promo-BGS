@@ -140,6 +140,23 @@ export function analyzePriceObservation(input: ManualObservationInput): ProductA
   };
 }
 
+export function getLowestPricePerProductStore(items: ProductAnomaly[]): ProductAnomaly[] {
+  const bestByProductAndStore = new Map<string, ProductAnomaly>();
+
+  for (const item of items) {
+    const normalizedName = item.productName.trim().toLowerCase().replace(/\s+/g, ' ');
+    const key = `${item.storeId}::${normalizedName}`;
+    const existing = bestByProductAndStore.get(key);
+    if (!existing || item.foundPrice < existing.foundPrice) {
+      bestByProductAndStore.set(key, item);
+    }
+  }
+
+  return Array.from(bestByProductAndStore.values()).sort(
+    (a, b) => a.foundPrice - b.foundPrice || b.discountPercent - a.discountPercent,
+  );
+}
+
 export function buildClientScanPayload(params: {
   stores: StoreId[];
   category: CategoryId;
@@ -147,13 +164,54 @@ export function buildClientScanPayload(params: {
   minDiscountPercent: number;
   items: ProductAnomaly[];
 }): ScanResponsePayload {
-  const anomalies = params.items
-    .filter((item) => item.discountPercent >= params.minDiscountPercent)
-    .sort((a, b) => b.discountPercent - a.discountPercent);
+  const allowedStores = new Set<StoreId>(params.stores);
+  const queryTerm = params.query.trim().toLowerCase();
 
-  const references = params.items
-    .filter((item) => item.discountPercent < params.minDiscountPercent)
-    .sort((a, b) => b.discountPercent - a.discountPercent);
+  const relevantItems = params.items
+    .filter((item) => {
+      if (!allowedStores.has(item.storeId)) return false;
+      if (queryTerm) {
+        const matchesQuery =
+          item.productName.toLowerCase().includes(queryTerm) ||
+          item.category.toLowerCase().includes(queryTerm);
+        if (!matchesQuery) return false;
+      }
+      return true;
+    })
+    .map((item) => {
+      const severity: ProductAnomaly['severity'] =
+        item.discountPercent >= 60
+          ? 'bug_provavel'
+          : item.discountPercent >= params.minDiscountPercent
+            ? 'abaixo_mercado'
+            : 'referencia';
+
+      const reason =
+        item.discountPercent >= 60
+          ? `Desvio extremo de ${item.discountPercent}% abaixo da média informada — possível erro de digitação ou bug de preço.`
+          : item.discountPercent >= params.minDiscountPercent
+            ? `Valor ${item.discountPercent}% abaixo da média informada de mercado.`
+            : item.discountPercent > 0
+              ? `Valor ${item.discountPercent}% abaixo da média informada (abaixo do limite de ${params.minDiscountPercent}%).`
+              : 'Preço igual ou acima da média de referência informada.';
+
+      return {
+        ...item,
+        severity,
+        reason,
+      };
+    });
+
+  // Lista 1: produtos que atingiram ou superaram a porcentagem configurada, ordenados pelo menor valor
+  const anomalies = relevantItems
+    .filter((item) => item.discountPercent >= params.minDiscountPercent)
+    .sort((a, b) => a.foundPrice - b.foundPrice || b.discountPercent - a.discountPercent);
+
+  // Lista 2: produtos que não atingiram a porcentagem configurada, menor valor por produto/loja
+  const rawReferences = relevantItems.filter(
+    (item) => item.discountPercent < params.minDiscountPercent,
+  );
+  const references = getLowestPricePerProductStore(rawReferences);
 
   const storesScanned = params.stores.map((storeId) => {
     const store = STORE_MAP[storeId];
