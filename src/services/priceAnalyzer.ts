@@ -61,10 +61,10 @@ export interface ManualObservationInput {
   storeId: StoreId;
   category: CategoryId;
   foundPrice: number;
-  marketAveragePrice: number;
+  marketAveragePrice?: number;
+  maxTargetPrice?: number;
   productUrl?: string;
   sellerInfo?: string;
-  minDiscountPercent: number;
 }
 
 export function analyzePriceObservation(input: ManualObservationInput): ProductAnomaly | null {
@@ -72,21 +72,20 @@ export function analyzePriceObservation(input: ManualObservationInput): ProductA
   if (!productName) return null;
 
   const foundPrice = Number(input.foundPrice);
-  const marketAveragePrice = Number(input.marketAveragePrice);
-
-  if (
-    !Number.isFinite(foundPrice) ||
-    !Number.isFinite(marketAveragePrice) ||
-    foundPrice <= 0 ||
-    marketAveragePrice <= 0
-  ) {
+  if (!Number.isFinite(foundPrice) || foundPrice <= 0) {
     return null;
   }
 
-  const discountPercent = Math.round(
-    ((marketAveragePrice - foundPrice) / marketAveragePrice) * 100,
-  );
-  const savingsAmount = Number((marketAveragePrice - foundPrice).toFixed(2));
+  const rawRef =
+    input.marketAveragePrice && Number.isFinite(input.marketAveragePrice) && input.marketAveragePrice > 0
+      ? Number(input.marketAveragePrice)
+      : input.maxTargetPrice && Number.isFinite(input.maxTargetPrice) && input.maxTargetPrice > 0
+        ? Number(input.maxTargetPrice)
+        : foundPrice;
+
+  const discountPercent =
+    rawRef > 0 ? Math.round(((rawRef - foundPrice) / rawRef) * 100) : 0;
+  const savingsAmount = Number((rawRef - foundPrice).toFixed(2));
   const store = STORE_MAP[input.storeId];
   const categoryObj = CATEGORIES.find((c) => c.id === input.category) ?? CATEGORIES[0];
 
@@ -96,21 +95,26 @@ export function analyzePriceObservation(input: ManualObservationInput): ProductA
     ? rawUrl
     : buildFallbackStoreSearchUrl(store.id, productName);
 
+  const withinTarget =
+    input.maxTargetPrice && input.maxTargetPrice > 0
+      ? foundPrice <= input.maxTargetPrice
+      : discountPercent >= 45;
+
   const severity: ProductAnomaly['severity'] =
-    discountPercent >= 60
+    withinTarget && discountPercent >= 35
       ? 'bug_provavel'
-      : discountPercent >= input.minDiscountPercent
+      : withinTarget
         ? 'abaixo_mercado'
         : 'referencia';
 
   const reason =
-    discountPercent >= 60
-      ? `Desvio extremo de ${discountPercent}% abaixo da média informada — possível erro de digitação ou bug de preço.`
-      : discountPercent >= input.minDiscountPercent
-        ? `Valor ${discountPercent}% abaixo da média informada de mercado.`
-        : discountPercent > 0
-          ? `Valor ${discountPercent}% abaixo da média informada (abaixo do limite de ${input.minDiscountPercent}%).`
-          : 'Preço igual ou acima da média de referência informada.';
+    input.maxTargetPrice && input.maxTargetPrice > 0
+      ? foundPrice <= input.maxTargetPrice
+        ? `Preço dentro do Valor Máximo Alvo informado (R$ ${input.maxTargetPrice.toFixed(2)}).`
+        : `Preço acima do Valor Máximo Alvo informado (R$ ${input.maxTargetPrice.toFixed(2)}).`
+      : discountPercent > 0
+        ? `Valor ${discountPercent}% abaixo da referência informada.`
+        : 'Preço de referência registrado.';
 
   const comparators = buildComparatorUrls(productName);
 
@@ -121,7 +125,7 @@ export function analyzePriceObservation(input: ManualObservationInput): ProductA
     storeId: store.id,
     storeName: store.name,
     foundPrice: Number(foundPrice.toFixed(2)),
-    marketAveragePrice: Number(marketAveragePrice.toFixed(2)),
+    marketAveragePrice: Number(rawRef.toFixed(2)),
     discountPercent,
     savingsAmount,
     severity,
@@ -138,6 +142,21 @@ export function analyzePriceObservation(input: ManualObservationInput): ProductA
     })),
     verificationStatus: 'pendente',
   };
+}
+
+export function getLowestPricePerStore(items: ProductAnomaly[]): ProductAnomaly[] {
+  const bestByStore = new Map<StoreId, ProductAnomaly>();
+
+  for (const item of items) {
+    const existing = bestByStore.get(item.storeId);
+    if (!existing || item.foundPrice < existing.foundPrice) {
+      bestByStore.set(item.storeId, item);
+    }
+  }
+
+  return Array.from(bestByStore.values()).sort(
+    (a, b) => a.foundPrice - b.foundPrice || b.discountPercent - a.discountPercent,
+  );
 }
 
 export function getLowestPricePerProductStore(items: ProductAnomaly[]): ProductAnomaly[] {
@@ -161,39 +180,38 @@ export function buildClientScanPayload(params: {
   stores: StoreId[];
   category: CategoryId;
   query: string;
-  minDiscountPercent: number;
+  maxTargetPrice: number;
   items: ProductAnomaly[];
 }): ScanResponsePayload {
   const allowedStores = new Set<StoreId>(params.stores);
   const queryTerm = params.query.trim().toLowerCase();
+  const target = params.maxTargetPrice;
 
   const relevantItems = params.items
     .filter((item) => {
       if (!allowedStores.has(item.storeId)) return false;
       if (queryTerm) {
-        const matchesQuery =
-          item.productName.toLowerCase().includes(queryTerm) ||
-          item.category.toLowerCase().includes(queryTerm);
-        if (!matchesQuery) return false;
+        const tokens = queryTerm.split(/\s+/).filter(Boolean);
+        const haystack = `${item.productName} ${item.category} ${item.productUrl}`.toLowerCase();
+        const matchesAll = tokens.every((tok) => haystack.includes(tok));
+        if (!matchesAll) return false;
       }
       return true;
     })
     .map((item) => {
-      const severity: ProductAnomaly['severity'] =
-        item.discountPercent >= 60
+      const withinTarget = target > 0 ? item.foundPrice <= target : true;
+      const severity: ProductAnomaly['severity'] = withinTarget
+        ? item.discountPercent >= 35
           ? 'bug_provavel'
-          : item.discountPercent >= params.minDiscountPercent
-            ? 'abaixo_mercado'
-            : 'referencia';
+          : 'abaixo_mercado'
+        : 'referencia';
 
       const reason =
-        item.discountPercent >= 60
-          ? `Desvio extremo de ${item.discountPercent}% abaixo da média informada — possível erro de digitação ou bug de preço.`
-          : item.discountPercent >= params.minDiscountPercent
-            ? `Valor ${item.discountPercent}% abaixo da média informada de mercado.`
-            : item.discountPercent > 0
-              ? `Valor ${item.discountPercent}% abaixo da média informada (abaixo do limite de ${params.minDiscountPercent}%).`
-              : 'Preço igual ou acima da média de referência informada.';
+        target > 0
+          ? withinTarget
+            ? `Encontrado por R$ ${item.foundPrice.toFixed(2)} — dentro do Valor Máximo Alvo (R$ ${target.toFixed(2)}).`
+            : `Menor preço acima do Valor Máximo Alvo (R$ ${target.toFixed(2)}).`
+          : item.reason;
 
       return {
         ...item,
@@ -202,20 +220,23 @@ export function buildClientScanPayload(params: {
       };
     });
 
-  // Lista 1: produtos que atingiram ou superaram a porcentagem configurada, ordenados pelo menor valor
-  const anomalies = relevantItems
-    .filter((item) => item.discountPercent >= params.minDiscountPercent)
+  // Lista 1: tudo com preço igual ou abaixo do Valor Máximo Alvo, ordenado do menor para o maior preço
+  const withinTargetItems = relevantItems
+    .filter((item) => (target > 0 ? item.foundPrice <= target : true))
     .sort((a, b) => a.foundPrice - b.foundPrice || b.discountPercent - a.discountPercent);
 
-  // Lista 2: produtos que não atingiram a porcentagem configurada, menor valor por produto/loja
-  const rawReferences = relevantItems.filter(
-    (item) => item.discountPercent < params.minDiscountPercent,
+  // Lista 2: itens acima do valor alvo — menor preço atual por loja associada (ou por produto/loja)
+  const aboveTargetItems = relevantItems.filter(
+    (item) => target > 0 && item.foundPrice > target,
   );
-  const references = getLowestPricePerProductStore(rawReferences);
+  const references =
+    withinTargetItems.length === 0
+      ? getLowestPricePerStore(aboveTargetItems)
+      : getLowestPricePerProductStore(aboveTargetItems);
 
   const storesScanned = params.stores.map((storeId) => {
     const store = STORE_MAP[storeId];
-    const count = anomalies.filter((item) => item.storeId === storeId).length;
+    const count = withinTargetItems.filter((item) => item.storeId === storeId).length;
     return {
       storeId,
       storeName: store.name,
@@ -234,9 +255,9 @@ export function buildClientScanPayload(params: {
     scannedAt: new Date().toISOString(),
     category: params.category,
     query: params.query.trim(),
-    minDiscountPercent: params.minDiscountPercent,
+    maxTargetPrice: target,
     storesScanned,
-    anomalies,
+    anomalies: withinTargetItems,
     references,
     sources: buildComparatorUrls(searchTerm).map((c) => ({
       title: `Comparar "${searchTerm}" no ${c.name}`,
@@ -249,7 +270,7 @@ export function parseBatchObservations(
   rawText: string,
   defaultStoreId: StoreId,
   category: CategoryId,
-  minDiscountPercent: number,
+  maxTargetPrice: number,
 ): ProductAnomaly[] {
   const lines = rawText
     .split('\n')
@@ -260,7 +281,7 @@ export function parseBatchObservations(
 
   for (const line of lines) {
     const parts = line.split(/[|;]/).map((p) => p.trim());
-    if (parts.length < 3) continue;
+    if (parts.length < 2) continue;
 
     const productName = parts[0];
     let storeId: StoreId = defaultStoreId;
@@ -268,9 +289,42 @@ export function parseBatchObservations(
     let marketAveragePrice = 0;
     let productUrl = '';
 
-    if (parts.length === 3) {
+    if (parts.length === 2) {
       foundPrice = parsePriceNumber(parts[1]);
-      marketAveragePrice = parsePriceNumber(parts[2]);
+    } else if (parts.length === 3) {
+      const maybeStore = parts[1].toLowerCase();
+      const matchedStore = STORES.find(
+        (s) => s.id === maybeStore || s.name.toLowerCase().includes(maybeStore),
+      );
+      if (matchedStore) {
+        storeId = matchedStore.id;
+        foundPrice = parsePriceNumber(parts[2]);
+      } else {
+        foundPrice = parsePriceNumber(parts[1]);
+        if (isValidHttpUrl(parts[2])) {
+          productUrl = parts[2];
+        } else {
+          marketAveragePrice = parsePriceNumber(parts[2]);
+        }
+      }
+    } else if (parts.length === 4) {
+      const maybeStore = parts[1].toLowerCase();
+      const matchedStore = STORES.find(
+        (s) => s.id === maybeStore || s.name.toLowerCase().includes(maybeStore),
+      );
+      if (matchedStore) {
+        storeId = matchedStore.id;
+        foundPrice = parsePriceNumber(parts[2]);
+        if (isValidHttpUrl(parts[3])) {
+          productUrl = parts[3];
+        } else {
+          marketAveragePrice = parsePriceNumber(parts[3]);
+        }
+      } else {
+        foundPrice = parsePriceNumber(parts[1]);
+        marketAveragePrice = parsePriceNumber(parts[2]);
+        productUrl = parts[3] ?? '';
+      }
     } else {
       const maybeStore = parts[1].toLowerCase();
       const matchedStore = STORES.find(
@@ -298,9 +352,9 @@ export function parseBatchObservations(
       storeId,
       category,
       foundPrice,
-      marketAveragePrice,
+      marketAveragePrice: marketAveragePrice > 0 ? marketAveragePrice : undefined,
+      maxTargetPrice: maxTargetPrice > 0 ? maxTargetPrice : undefined,
       productUrl,
-      minDiscountPercent,
     });
 
     if (item) {

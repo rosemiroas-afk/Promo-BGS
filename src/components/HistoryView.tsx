@@ -1,7 +1,7 @@
 import { ArrowUpRight, Clock, Trash2 } from 'lucide-react';
 import { CATEGORIES } from '../constants/stores.ts';
 import type { ScanResponsePayload } from '../types.ts';
-import { formatDateTimeBR } from '../utils/formatters.ts';
+import { formatBRL, formatDateTimeBR } from '../utils/formatters.ts';
 
 interface HistoryViewProps {
   history: ScanResponsePayload[];
@@ -89,14 +89,22 @@ export function HistoryView({
                   )}
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">
-                    Filtro ≥ {scan.minDiscountPercent}%
+                    {scan.maxTargetPrice && scan.maxTargetPrice > 0
+                      ? `Alvo ≤ ${formatBRL(scan.maxTargetPrice)}`
+                      : `Filtro ≥ ${scan.minDiscountPercent ?? 45}%`}
                   </span>
                 </div>
 
                 <div className="mt-1.5 flex flex-wrap items-center gap-3 text-sm">
                   <span className="font-semibold text-slate-900 font-mono tabular-nums">
                     {scan.anomalies.length}{' '}
-                    {scan.anomalies.length === 1 ? 'anomalia detectada' : 'anomalias detectadas'}
+                    {scan.maxTargetPrice && scan.maxTargetPrice > 0
+                      ? scan.anomalies.length === 1
+                        ? 'item no alvo'
+                        : 'itens no alvo'
+                      : scan.anomalies.length === 1
+                        ? 'anomalia detectada'
+                        : 'anomalias detectadas'}
                   </span>
                   {maxDiscount > 0 && (
                     <>

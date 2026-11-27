@@ -331,6 +331,9 @@ async function startServer() {
         ? (body.category as CategoryId)
         : 'all';
       const query = typeof body.query === 'string' ? body.query.slice(0, 140) : '';
+      const rawTarget = Number(body.maxTargetPrice);
+      const maxTargetPrice =
+        Number.isFinite(rawTarget) && rawTarget > 0 ? Number(rawTarget.toFixed(2)) : undefined;
       const rawThreshold = Number(body.minDiscountPercent);
       const minDiscountPercent =
         Number.isFinite(rawThreshold) && rawThreshold >= 15 && rawThreshold <= 90
@@ -354,13 +357,26 @@ async function startServer() {
         return;
       }
 
-      const anomalies = settled
-        .flatMap((r) => r.anomalies)
-        .sort((a, b) => b.discountPercent - a.discountPercent);
+      const allItems = settled.flatMap((r) => [...r.anomalies, ...r.references]);
 
-      const references = settled
-        .flatMap((r) => r.references)
-        .sort((a, b) => b.discountPercent - a.discountPercent);
+      let anomalies: ProductAnomaly[];
+      let references: ProductAnomaly[];
+
+      if (maxTargetPrice !== undefined) {
+        anomalies = allItems
+          .filter((item) => item.foundPrice <= maxTargetPrice)
+          .sort((a, b) => a.foundPrice - b.foundPrice);
+        references = allItems
+          .filter((item) => item.foundPrice > maxTargetPrice)
+          .sort((a, b) => a.foundPrice - b.foundPrice);
+      } else {
+        anomalies = settled
+          .flatMap((r) => r.anomalies)
+          .sort((a, b) => a.foundPrice - b.foundPrice);
+        references = settled
+          .flatMap((r) => r.references)
+          .sort((a, b) => a.foundPrice - b.foundPrice);
+      }
 
       const sourceMap = new Map<string, GroundingSource>();
       for (const r of settled) {
@@ -376,6 +392,7 @@ async function startServer() {
         scannedAt: new Date().toISOString(),
         category,
         query: query.trim(),
+        maxTargetPrice,
         minDiscountPercent,
         storesScanned: settled.map((r) => r.summary),
         anomalies,

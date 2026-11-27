@@ -65,7 +65,8 @@ export interface ScanRequestPayload {
   stores: StoreId[];
   category: CategoryId;
   query: string;
-  minDiscountPercent: number;
+  maxTargetPrice?: number;
+  minDiscountPercent?: number;
 }
 
 export interface ScanResponsePayload {
@@ -73,7 +74,8 @@ export interface ScanResponsePayload {
   scannedAt: string;
   category: CategoryId;
   query: string;
-  minDiscountPercent: number;
+  maxTargetPrice?: number;
+  minDiscountPercent?: number;
   storesScanned: StoreScanSummary[];
   anomalies: ProductAnomaly[];
   references: ProductAnomaly[];

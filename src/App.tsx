@@ -24,7 +24,7 @@ import {
   buildComparatorUrls,
   checkBackendAvailable,
   detectStoreFromUrl,
-  getLowestPricePerProductStore,
+  getLowestPricePerStore,
   parseBatchObservations,
   parsePriceNumber,
 } from './services/priceAnalyzer.ts';
@@ -45,8 +45,6 @@ const HISTORY_STORAGE_KEY = 'radar_bugs_manual_history_v1';
 const OBSERVED_POOL_STORAGE_KEY = 'radar_bugs_observed_pool_v1';
 const MAX_HISTORY_ENTRIES = 20;
 
-const DISCOUNT_THRESHOLDS = [35, 45, 60];
-
 const TAB_TITLES: Record<ActiveTab, string> = {
   scan: 'Varredura Manual',
   audit: 'Auditar Anúncio',
@@ -64,7 +62,7 @@ export default function App() {
   );
   const [category, setCategory] = useState<CategoryId>('all');
   const [query, setQuery] = useState('');
-  const [minDiscountPercent, setMinDiscountPercent] = useState<number>(45);
+  const [maxTargetPriceInput, setMaxTargetPriceInput] = useState<string>('1500');
 
   // Scan execution & client-side mode state
   const [backendAvailable, setBackendAvailable] = useState(false);
@@ -177,15 +175,20 @@ export default function App() {
   async function executeManualScan(overrideStores?: StoreId[], overrideQuery?: string) {
     const storesToUse = overrideStores ?? selectedStores;
     const queryToUse = overrideQuery !== undefined ? overrideQuery : query;
+    const parsedTarget = parsePriceNumber(maxTargetPriceInput);
 
     if (storesToUse.length === 0 || isScanning) return;
+
+    if (parsedTarget <= 0) {
+      setScanError('Informe um Valor Máximo Alvo (R$) válido maior que zero.');
+      return;
+    }
 
     setIsScanning(true);
     setScanError(null);
     setSelectedItemId(null);
 
     if (!backendAvailable) {
-      // Merge current scan items with observedPool (deduplicated by id) and apply selected stores, query & percentage threshold
       const mergedMap = new Map<string, ProductAnomaly>();
       for (const item of observedPool) {
         mergedMap.set(item.id, item);
@@ -200,7 +203,7 @@ export default function App() {
         stores: storesToUse,
         category,
         query: queryToUse.trim(),
-        minDiscountPercent,
+        maxTargetPrice: parsedTarget,
         items: Array.from(mergedMap.values()),
       });
 
@@ -224,7 +227,7 @@ export default function App() {
           stores: storesToUse,
           category,
           query: queryToUse.trim(),
-          minDiscountPercent,
+          maxTargetPrice: parsedTarget,
         }),
       });
 
@@ -288,11 +291,16 @@ export default function App() {
       : [];
     const combined = [...newItems, ...existingItems];
 
+    const parsedTarget =
+      currentScan?.maxTargetPrice && currentScan.maxTargetPrice > 0
+        ? currentScan.maxTargetPrice
+        : parsePriceNumber(maxTargetPriceInput) || newItems[0].foundPrice;
+
     const updated = buildClientScanPayload({
       stores: baseStores,
       category: currentScan?.category ?? category,
       query: currentScan?.query ?? query,
-      minDiscountPercent: currentScan?.minDiscountPercent ?? minDiscountPercent,
+      maxTargetPrice: parsedTarget,
       items: combined,
     });
 
@@ -309,8 +317,10 @@ export default function App() {
 
     const found = parsePriceNumber(obsFoundPrice);
     const market = parsePriceNumber(obsMarketPrice);
-    if (!obsProductName.trim() || found <= 0 || market <= 0) {
-      setObsError('Preencha o nome do produto, o preço encontrado e a média de mercado.');
+    const target = parsePriceNumber(maxTargetPriceInput);
+
+    if (!obsProductName.trim() || found <= 0) {
+      setObsError('Preencha o nome/código do produto e o preço encontrado.');
       return;
     }
 
@@ -320,13 +330,13 @@ export default function App() {
       storeId: detected?.id ?? obsStoreId,
       category,
       foundPrice: found,
-      marketAveragePrice: market,
+      marketAveragePrice: market > 0 ? market : undefined,
+      maxTargetPrice: target > 0 ? target : undefined,
       productUrl: obsUrl.trim(),
-      minDiscountPercent,
     });
 
     if (!item) {
-      setObsError('Não foi possível calcular o desvio com os valores informados.');
+      setObsError('Não foi possível registrar o produto com os valores informados.');
       return;
     }
 
@@ -341,16 +351,17 @@ export default function App() {
     e.preventDefault();
     setObsError(null);
 
+    const target = parsePriceNumber(maxTargetPriceInput);
     const parsedItems = parseBatchObservations(
       obsBatchText,
       obsStoreId,
       category,
-      minDiscountPercent,
+      target,
     );
 
     if (parsedItems.length === 0) {
       setObsError(
-        'Nenhuma linha válida encontrada. Use: Produto | Loja | Preço Encontrado | Média Mercado | Link (opcional)',
+        'Nenhuma linha válida encontrada. Use: Produto | Loja | Preço (R$) | Link (opcional)',
       );
       return;
     }
@@ -447,15 +458,23 @@ export default function App() {
     URL.revokeObjectURL(url);
   }
 
-  // Lista 1 (Superior): produtos nas lojas selecionadas que atingiram ou superaram a porcentagem configurada, ordenados pelo menor valor
+  const activeTargetPrice = useMemo(() => {
+    if (currentScan?.maxTargetPrice && currentScan.maxTargetPrice > 0) {
+      return currentScan.maxTargetPrice;
+    }
+    return parsePriceNumber(maxTargetPriceInput);
+  }, [currentScan, maxTargetPriceInput]);
+
+  // Lista 1 (Superior): tudo com preço igual ou abaixo do Valor Máximo Alvo, ordenado do menor para o maior preço
   const list1Items = useMemo(() => {
     if (!currentScan) return [];
     const scannedStoreIds = new Set(currentScan.storesScanned.map((s) => s.storeId));
+    const allItems = [...currentScan.anomalies, ...currentScan.references];
 
-    return currentScan.anomalies
+    return allItems
       .filter((item) => {
         if (!scannedStoreIds.has(item.storeId)) return false;
-        if (item.discountPercent < currentScan.minDiscountPercent) return false;
+        if (activeTargetPrice > 0 && item.foundPrice > activeTargetPrice) return false;
         if (storeFilter !== 'all' && item.storeId !== storeFilter) return false;
         if (severityFilter === 'bug_provavel' && item.severity !== 'bug_provavel')
           return false;
@@ -485,16 +504,17 @@ export default function App() {
         if (sortBy === 'savings_desc') return b.savingsAmount - a.savingsAmount;
         return a.foundPrice - b.foundPrice || b.discountPercent - a.discountPercent;
       });
-  }, [currentScan, storeFilter, severityFilter, tableSearch, sortBy]);
+  }, [currentScan, activeTargetPrice, storeFilter, severityFilter, tableSearch, sortBy]);
 
-  // Lista 2 (Inferior): produtos sem desconto na porcentagem desejada, exibindo o menor valor encontrado por produto/loja
+  // Lista 2 (Inferior): menor preço atual encontrado em cada loja associada quando acima do valor alvo
   const list2Items = useMemo(() => {
     if (!currentScan) return [];
     const scannedStoreIds = new Set(currentScan.storesScanned.map((s) => s.storeId));
+    const allItems = [...currentScan.anomalies, ...currentScan.references];
 
-    const belowThreshold = currentScan.references.filter((item) => {
+    const aboveTarget = allItems.filter((item) => {
       if (!scannedStoreIds.has(item.storeId)) return false;
-      if (item.discountPercent >= currentScan.minDiscountPercent) return false;
+      if (activeTargetPrice > 0 && item.foundPrice <= activeTargetPrice) return false;
       if (storeFilter !== 'all' && item.storeId !== storeFilter) return false;
       if (
         severityFilter === 'confirmado' &&
@@ -513,8 +533,15 @@ export default function App() {
       return true;
     });
 
-    return getLowestPricePerProductStore(belowThreshold);
-  }, [currentScan, storeFilter, severityFilter, tableSearch]);
+    return getLowestPricePerStore(aboveTarget);
+  }, [currentScan, activeTargetPrice, storeFilter, severityFilter, tableSearch]);
+
+  const lowestFoundPrice = useMemo(() => {
+    if (!currentScan) return 0;
+    const all = [...currentScan.anomalies, ...currentScan.references];
+    if (all.length === 0) return 0;
+    return all.reduce((min, item) => Math.min(min, item.foundPrice), all[0].foundPrice);
+  }, [currentScan]);
 
   const selectedItem = useMemo(() => {
     if (!currentScan || !selectedItemId) return null;
@@ -524,14 +551,6 @@ export default function App() {
       null
     );
   }, [currentScan, selectedItemId]);
-
-  const highestDiscount = useMemo(() => {
-    if (!currentScan || currentScan.anomalies.length === 0) return 0;
-    return currentScan.anomalies.reduce(
-      (max, item) => Math.max(max, item.discountPercent),
-      0,
-    );
-  }, [currentScan]);
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof Radar }> = [
     { id: 'scan', label: 'Varredura Manual', icon: Radar },
@@ -741,7 +760,7 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Category, Query & Discount Threshold */}
+                {/* Category, Query & Max Target Price */}
                 <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-12">
                   <div className="md:col-span-3">
                     <label
@@ -769,7 +788,7 @@ export default function App() {
                       htmlFor="scan-query"
                       className="block text-xs font-medium text-slate-700"
                     >
-                      Produto específico ou termo (opcional)
+                      Nome ou código/número do produto
                     </label>
                     <div className="relative mt-1.5">
                       <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -778,34 +797,33 @@ export default function App() {
                         type="text"
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
-                        placeholder="Ex: RTX 4070, iPhone 15, Geladeira... (vazio = geral)"
+                        placeholder="Ex: RTX 4070, iPhone 15, SKU 984210..."
                         className="h-10 w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
                       />
                     </div>
                   </div>
 
                   <div className="md:col-span-4">
-                    <span className="block text-xs font-medium text-slate-700">
-                      Desvio mínimo abaixo do mercado
-                    </span>
-                    <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
-                      {DISCOUNT_THRESHOLDS.map((pct) => {
-                        const active = minDiscountPercent === pct;
-                        return (
-                          <button
-                            key={pct}
-                            type="button"
-                            onClick={() => setMinDiscountPercent(pct)}
-                            className={`h-8 rounded-md font-mono text-xs font-medium tabular-nums whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-                              active
-                                ? 'bg-white text-slate-900 shadow-sm'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            ≥ {pct}%
-                          </button>
-                        );
-                      })}
+                    <label
+                      htmlFor="scan-max-target-price"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Valor Máximo Alvo (R$)
+                    </label>
+                    <div className="relative mt-1.5">
+                      <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs font-medium text-slate-500">
+                        R$
+                      </span>
+                      <input
+                        id="scan-max-target-price"
+                        type="text"
+                        inputMode="decimal"
+                        value={maxTargetPriceInput}
+                        onChange={(e) => setMaxTargetPriceInput(e.target.value)}
+                        placeholder="Ex: 1500,00"
+                        className="h-10 w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 font-mono text-sm font-medium text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        required
+                      />
                     </div>
                   </div>
                 </div>
@@ -813,8 +831,8 @@ export default function App() {
                 <div className="mt-5 flex flex-col justify-between gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
                   <p className="text-xs text-slate-500">
                     {backendAvailable
-                      ? 'Compara preços encontrados nos sites com a média atual de mercado no Brasil e sinaliza possíveis bugs de valor.'
-                      : 'Gera links diretos para busca nas lojas e analisa os preços observados diretamente no navegador (100% client-side).'}
+                      ? 'Consulta as lojas selecionadas e filtra tudo com preço igual ou abaixo do Valor Máximo Alvo (R$).'
+                      : 'Consulta as lojas associadas e exibe todos os resultados iguais ou abaixo do Valor Máximo Alvo (R$) diretamente no navegador.'}
                   </p>
                   <button
                     type="submit"
@@ -824,7 +842,7 @@ export default function App() {
                     <Radar className="h-4 w-4 shrink-0" />
                     <span>
                       {isScanning
-                        ? 'Executando Varredura na Web...'
+                        ? 'Varrendo Lojas...'
                         : backendAvailable
                           ? 'Iniciar Varredura Manual'
                           : 'Abrir Painel de Varredura'}
@@ -983,7 +1001,7 @@ export default function App() {
                         htmlFor="obs-market-price"
                         className="block text-xs font-medium text-slate-700"
                       >
-                        Média mercado (R$)
+                        Referência (R$, opcional)
                       </label>
                       <input
                         id="obs-market-price"
@@ -993,7 +1011,6 @@ export default function App() {
                         onChange={(e) => setObsMarketPrice(e.target.value)}
                         placeholder="Ex: 3.899,00"
                         className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
-                        required
                       />
                     </div>
 
@@ -1012,8 +1029,8 @@ export default function App() {
                         type="url"
                         value={obsUrl}
                         onChange={(e) => setObsUrl(e.target.value)}
-                        placeholder="Link direto do anúncio (opcional — ex: https://www.kabum.com.br/produto/...)"
-                        aria-label="Link direto do anúncio"
+                        placeholder="Link exato do produto na loja (ex: https://www.kabum.com.br/produto/...)"
+                        aria-label="Link direto do produto na loja"
                         className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -1025,13 +1042,13 @@ export default function App() {
                       value={obsBatchText}
                       onChange={(e) => setObsBatchText(e.target.value)}
                       placeholder={
-                        'Cole uma oferta por linha no formato:\nNotebook Gamer RTX 4060 | Kabum | 2999.90 | 5899.00 | https://www.kabum.com.br/...\nSmart TV 55 4K | Magalu | 1299.00 | 2699.00'
+                        'Cole uma oferta por linha no formato:\nNotebook Gamer RTX 4060 | Kabum | 2999.90 | https://www.kabum.com.br/produto/...\nSmart TV 55 4K | Magalu | 1299.00 | https://www.magazineluiza.com.br/...'
                       }
                       className="w-full rounded-lg border border-slate-300 bg-white p-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs text-slate-500">
-                        Formato: Produto | Loja | Preço Visto | Média Mercado | Link (opcional)
+                        Formato: Produto | Loja | Preço (R$) | Link exato do produto (opcional)
                       </span>
                       <button
                         type="submit"
@@ -1148,38 +1165,46 @@ export default function App() {
                   {/* 4-Column Summary Strip */}
                   <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white lg:grid-cols-4 lg:divide-y-0">
                     <div className="p-5">
-                      <p className="text-xs text-slate-500">Anomalias Detectadas</p>
+                      <p className="text-xs text-slate-500">Dentro do Valor Alvo</p>
                       <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
-                        {currentScan.anomalies.length}
+                        {list1Items.length}
                       </p>
                       <p className="mt-0.5 text-xs text-slate-500">
-                        Desconto ≥ {currentScan.minDiscountPercent}% abaixo do mercado
+                        {activeTargetPrice > 0
+                          ? `Preço ≤ ${formatBRL(activeTargetPrice)}`
+                          : 'Todos os itens listados'}
                       </p>
                     </div>
                     <div className="p-5">
-                      <p className="text-xs text-slate-500">Maior Desconto</p>
+                      <p className="text-xs text-slate-500">Menor Preço Encontrado</p>
                       <p
                         className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
-                          highestDiscount >= 60
-                            ? 'text-red-600'
-                            : highestDiscount > 0
+                          lowestFoundPrice > 0 &&
+                          activeTargetPrice > 0 &&
+                          lowestFoundPrice <= activeTargetPrice
+                            ? 'text-emerald-700'
+                            : lowestFoundPrice > 0
                               ? 'text-amber-700'
                               : 'text-slate-400'
                         }`}
                       >
-                        {highestDiscount > 0 ? `-${highestDiscount}%` : '0%'}
+                        {lowestFoundPrice > 0 ? formatBRL(lowestFoundPrice) : '—'}
                       </p>
                       <p className="mt-0.5 text-xs text-slate-500">
-                        Desvio máximo encontrado
+                        {lowestFoundPrice > 0 && activeTargetPrice > 0
+                          ? lowestFoundPrice <= activeTargetPrice
+                            ? 'Atingiu o Valor Máximo Alvo'
+                            : 'Acima do Valor Máximo Alvo'
+                          : 'Aguardando preços'}
                       </p>
                     </div>
                     <div className="p-5">
-                      <p className="text-xs text-slate-500">Lojas Consultadas</p>
+                      <p className="text-xs text-slate-500">Lojas Associadas</p>
                       <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
                         {currentScan.storesScanned.length} / {STORES.length}
                       </p>
                       <p className="mt-0.5 text-xs text-slate-500">
-                        {currentScan.references.length} preços de referência extras
+                        {list2Items.length} menor(es) preço(s) por loja acima do alvo
                       </p>
                     </div>
                     <div className="p-5">
@@ -1210,15 +1235,15 @@ export default function App() {
                               s.status === 'erro'
                                 ? 'text-red-700'
                                 : s.itemsFound > 0
-                                  ? 'text-slate-900'
+                                  ? 'text-emerald-700'
                                   : 'text-slate-500'
                             }`}
                           >
                             {s.status === 'erro'
                               ? 'erro'
                               : s.itemsFound > 0
-                                ? `${s.itemsFound} ${s.itemsFound === 1 ? 'anomalia' : 'anomalias'}`
-                                : 'sem bugs'}
+                                ? `${s.itemsFound} no alvo`
+                                : 'nenhum no alvo'}
                           </strong>
                         </span>
                       </span>
@@ -1229,10 +1254,12 @@ export default function App() {
                   <div className="flex flex-col justify-between gap-3 rounded-lg border border-slate-200 bg-white px-6 py-4 lg:flex-row lg:items-center">
                     <div>
                       <h3 className="text-sm font-semibold text-slate-900">
-                        Resultados da Varredura (Filtro ≥ {currentScan.minDiscountPercent}%)
+                        Resultados para{' '}
+                        {currentScan.query ? `“${currentScan.query}”` : 'Busca Geral'} — Valor Máximo Alvo:{' '}
+                        {activeTargetPrice > 0 ? formatBRL(activeTargetPrice) : 'Sem limite'}
                       </h3>
                       <p className="mt-0.5 text-xs text-slate-500">
-                        Divididos entre ofertas que atingiram a porcentagem desejada e menores valores encontrados nas lojas selecionadas.
+                        Ordenado do menor para o maior preço com links diretos para cada loja associada.
                       </p>
                     </div>
 
@@ -1270,29 +1297,27 @@ export default function App() {
                         onChange={(e) =>
                           setSeverityFilter(e.target.value as SeverityFilter)
                         }
-                        aria-label="Filtrar por classificação"
+                        aria-label="Filtrar por status"
                         className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none"
                       >
-                        <option value="all">Todas Classificações</option>
-                        <option value="bug_provavel">Bug Provável (≥ 60%)</option>
-                        <option value="abaixo_mercado">Abaixo do Mercado</option>
+                        <option value="all">Todos os Status</option>
                         <option value="confirmado">Confirmados por Você</option>
                       </select>
 
                       <select
                         value={sortBy}
                         onChange={(e) => setSortBy(e.target.value as SortOption)}
-                        aria-label="Ordenar Lista 1"
+                        aria-label="Ordenar resultados"
                         className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none"
                       >
                         <option value="price_asc">Menor Preço R$</option>
-                        <option value="discount_desc">Maior Desconto %</option>
                         <option value="savings_desc">Maior Economia R$</option>
+                        <option value="discount_desc">Maior Desconto %</option>
                       </select>
                     </div>
                   </div>
 
-                  {/* LISTA 1 (Superior): Ofertas / Bugs na porcentagem configurada, ordenados pelo menor valor */}
+                  {/* LISTA 1 (Superior): Produtos com preço igual ou abaixo do Valor Máximo Alvo */}
                   <section
                     aria-labelledby="lista-1-heading"
                     className="rounded-lg border border-slate-200 bg-white"
@@ -1303,23 +1328,22 @@ export default function App() {
                           id="lista-1-heading"
                           className="text-sm font-semibold text-slate-900"
                         >
-                          Lista 1 — Ofertas e Bugs com Desconto ≥ {currentScan.minDiscountPercent}% ({list1Items.length})
+                          Produtos Até {activeTargetPrice > 0 ? formatBRL(activeTargetPrice) : 'o Valor Alvo'} ({list1Items.length})
                         </h3>
                         <p className="mt-0.5 text-xs text-slate-500">
-                          Produtos nas lojas selecionadas que atingiram ou superaram o critério de porcentagem, ordenados pelo menor valor.
+                          Tudo o que foi encontrado com preço igual ou abaixo do Valor Máximo Alvo, ordenado do menor para o maior preço.
                         </p>
                       </div>
                     </div>
 
                     {list1Items.length === 0 ? (
-                      <div className="px-6 py-8 text-center">
-                        <p className="text-sm font-medium text-slate-900">
-                          Nenhuma oferta ou bug com desconto ≥ {currentScan.minDiscountPercent}% encontrado com os filtros atuais.
+                      <div className="px-6 py-6 text-center">
+                        <p className="text-sm font-semibold text-amber-900">
+                          Nenhum preço atingiu o Valor Máximo Alvo de{' '}
+                          {activeTargetPrice > 0 ? formatBRL(activeTargetPrice) : 'referência'}.
                         </p>
-                        <p className="mt-1 text-xs text-slate-500">
-                          {list2Items.length > 0
-                            ? 'Confira abaixo a Lista 2 com os menores valores encontrados nas lojas selecionadas.'
-                            : 'Registre os preços encontrados no painel acima ou ajuste a porcentagem mínima.'}
+                        <p className="mt-1 text-xs text-slate-600">
+                          Veja abaixo o menor preço atual encontrado em cada loja associada e os links diretos para abrir cada página.
                         </p>
                       </div>
                     ) : (
@@ -1327,21 +1351,24 @@ export default function App() {
                         <table className="w-full border-collapse text-left text-sm">
                           <thead>
                             <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                              <th className="py-3 pl-6 pr-4">Produto & Classificação</th>
-                              <th className="px-4 py-3">Loja</th>
-                              <th className="px-4 py-3 text-right">Menor Valor</th>
-                              <th className="px-4 py-3 text-right">Média Mercado</th>
-                              <th className="px-4 py-3 text-right">Desvio</th>
-                              <th className="py-3 pl-4 pr-6 text-right">Ações</th>
+                              <th className="py-3 pl-6 pr-4">Produto</th>
+                              <th className="px-4 py-3">Loja / Site</th>
+                              <th className="px-4 py-3 text-right">Valor Encontrado</th>
+                              <th className="px-4 py-3 text-right">Diferença p/ Alvo</th>
+                              <th className="py-3 pl-4 pr-6 text-right">Link Direto</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200">
                             {list1Items.map((item) => {
-                              const isExtreme = item.severity === 'bug_provavel';
+                              const storeDomain = STORE_MAP[item.storeId]?.domain;
                               const isDiscarded =
                                 item.verificationStatus === 'falso_positivo';
                               const isConfirmed =
                                 item.verificationStatus === 'confirmado';
+                              const diffFromTarget =
+                                activeTargetPrice > 0
+                                  ? Number((activeTargetPrice - item.foundPrice).toFixed(2))
+                                  : 0;
 
                               return (
                                 <tr
@@ -1358,12 +1385,8 @@ export default function App() {
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                                       <span>{item.category}</span>
                                       <span aria-hidden="true">·</span>
-                                      <span
-                                        className={`font-medium ${
-                                          isExtreme ? 'text-red-700' : 'text-amber-700'
-                                        }`}
-                                      >
-                                        {isExtreme ? 'Bug Provável' : 'Abaixo do Mercado'}
+                                      <span className="font-medium text-emerald-700">
+                                        Dentro do Valor Alvo
                                       </span>
                                       {isConfirmed && (
                                         <>
@@ -1385,33 +1408,27 @@ export default function App() {
                                   </td>
 
                                   <td className="px-4 py-3.5 align-top whitespace-nowrap">
-                                    <span className="text-sm font-medium text-slate-800">
+                                    <span className="block text-sm font-medium text-slate-800">
                                       {item.storeName}
                                     </span>
+                                    {storeDomain && (
+                                      <span className="block font-mono text-xs text-slate-500">
+                                        {storeDomain}
+                                      </span>
+                                    )}
                                   </td>
 
                                   <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
-                                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                                    <span className="font-mono text-base font-semibold text-emerald-700 tabular-nums">
                                       {formatBRL(item.foundPrice)}
                                     </span>
                                   </td>
 
                                   <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
-                                    <span className="font-mono text-slate-500 tabular-nums">
-                                      {formatBRL(item.marketAveragePrice)}
-                                    </span>
-                                  </td>
-
-                                  <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
-                                    <span
-                                      className={`block font-mono font-semibold tabular-nums ${
-                                        isExtreme ? 'text-red-600' : 'text-amber-700'
-                                      }`}
-                                    >
-                                      -{item.discountPercent}%
-                                    </span>
-                                    <span className="block font-mono text-xs text-slate-500 tabular-nums">
-                                      -{formatBRL(item.savingsAmount)}
+                                    <span className="block font-mono text-xs font-medium text-emerald-700 tabular-nums">
+                                      {diffFromTarget > 0
+                                        ? `${formatBRL(diffFromTarget)} abaixo`
+                                        : 'No valor exato'}
                                     </span>
                                   </td>
 
@@ -1432,9 +1449,9 @@ export default function App() {
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         aria-label={`Abrir ${item.productName} na ${item.storeName}`}
-                                        className="inline-flex min-h-[36px] items-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-slate-800"
+                                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-blue-800"
                                       >
-                                        <span>Abrir</span>
+                                        <span>Abrir na {item.storeName}</span>
                                         <ExternalLink className="h-3 w-3 shrink-0" />
                                       </a>
                                     </div>
@@ -1448,8 +1465,8 @@ export default function App() {
                     )}
                   </section>
 
-                  {/* LISTA 2 (Inferior): Sem desconto na porcentagem desejada — menor valor encontrado por produto/loja */}
-                  {list2Items.length > 0 && (
+                  {/* LISTA 2 (Inferior): Menor preço atual encontrado em cada loja associada */}
+                  {(list1Items.length === 0 || list2Items.length > 0) && (
                     <section
                       aria-labelledby="lista-2-heading"
                       className="rounded-lg border border-amber-200 bg-white"
@@ -1459,10 +1476,14 @@ export default function App() {
                           id="lista-2-heading"
                           className="text-sm font-semibold text-amber-950"
                         >
-                          Lista 2 — Menores Valores Sem Desconto ≥ {currentScan.minDiscountPercent}% ({list2Items.length})
+                          {list1Items.length === 0
+                            ? 'Nenhum site atingiu o Valor Máximo Alvo — Menor preço atual em cada loja associada'
+                            : `Menores preços acima do Valor Máximo Alvo (${list2Items.length})`}
                         </h3>
                         <p className="mt-0.5 text-xs font-medium text-amber-900">
-                          Não foi identificado desconto na porcentagem desejada, mas estes são os menores valores encontrados nas lojas:
+                          {list1Items.length === 0
+                            ? `Nenhum preço encontrado igual ou abaixo de ${activeTargetPrice > 0 ? formatBRL(activeTargetPrice) : 'seu alvo'}. Menor preço atual encontrado em cada loja associada (ordenado do menor para o maior):`
+                            : 'Estes itens ultrapassaram o Valor Máximo Alvo, ordenados pelo menor preço encontrado por loja:'}
                         </p>
                       </div>
 
@@ -1471,11 +1492,10 @@ export default function App() {
                           <thead>
                             <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                               <th className="py-3 pl-6 pr-4">Produto</th>
-                              <th className="px-4 py-3">Site / Loja</th>
+                              <th className="px-4 py-3">Loja / Site</th>
                               <th className="px-4 py-3 text-right">Menor Valor Encontrado</th>
-                              <th className="px-4 py-3 text-right">Média Mercado</th>
-                              <th className="px-4 py-3 text-right">Diferença</th>
-                              <th className="py-3 pl-4 pr-6 text-right">Ações</th>
+                              <th className="px-4 py-3 text-right">Acima do Alvo</th>
+                              <th className="py-3 pl-4 pr-6 text-right">Link Direto</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200">
@@ -1485,6 +1505,10 @@ export default function App() {
                                 item.verificationStatus === 'falso_positivo';
                               const isConfirmed =
                                 item.verificationStatus === 'confirmado';
+                              const excess =
+                                activeTargetPrice > 0
+                                  ? Number((item.foundPrice - activeTargetPrice).toFixed(2))
+                                  : 0;
 
                               return (
                                 <tr
@@ -1537,23 +1561,8 @@ export default function App() {
                                   </td>
 
                                   <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
-                                    <span className="font-mono text-slate-500 tabular-nums">
-                                      {formatBRL(item.marketAveragePrice)}
-                                    </span>
-                                  </td>
-
-                                  <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
-                                    <span className="block font-mono text-xs font-medium text-slate-700 tabular-nums">
-                                      {item.discountPercent > 0
-                                        ? `-${item.discountPercent}%`
-                                        : item.discountPercent < 0
-                                          ? `+${Math.abs(item.discountPercent)}%`
-                                          : '0%'}
-                                    </span>
-                                    <span className="block font-mono text-xs text-slate-500 tabular-nums">
-                                      {item.savingsAmount > 0
-                                        ? `-${formatBRL(item.savingsAmount)}`
-                                        : 'Sem economia'}
+                                    <span className="font-mono text-xs font-medium text-amber-800 tabular-nums">
+                                      {excess > 0 ? `+${formatBRL(excess)}` : '—'}
                                     </span>
                                   </td>
 
@@ -1574,9 +1583,9 @@ export default function App() {
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         aria-label={`Abrir ${item.productName} na ${item.storeName}`}
-                                        className="inline-flex min-h-[36px] items-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-slate-800"
+                                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-slate-800"
                                       >
-                                        <span>Abrir</span>
+                                        <span>Abrir na {item.storeName}</span>
                                         <ExternalLink className="h-3 w-3 shrink-0" />
                                       </a>
                                     </div>
@@ -1584,6 +1593,72 @@ export default function App() {
                                 </tr>
                               );
                             })}
+
+                            {/* When no item reached target price, show direct links for associated stores without a recorded price yet */}
+                            {list1Items.length === 0 &&
+                              currentScan.storesScanned
+                                .filter(
+                                  (s) =>
+                                    (storeFilter === 'all' || s.storeId === storeFilter) &&
+                                    !list2Items.some((item) => item.storeId === s.storeId),
+                                )
+                                .map((s) => {
+                                  const storeDef = STORE_MAP[s.storeId];
+                                  const searchTerm =
+                                    currentScan.query.trim() ||
+                                    CATEGORIES.find((c) => c.id === currentScan.category)?.label ||
+                                    'ofertas';
+                                  const directHref = currentScan.query.trim()
+                                    ? buildFallbackStoreSearchUrl(s.storeId, currentScan.query.trim())
+                                    : `https://www.${storeDef.domain}`;
+
+                                  return (
+                                    <tr key={`store-fallback-${s.storeId}`} className="bg-slate-50/40">
+                                      <td className="max-w-md py-3.5 pl-6 pr-4 align-top">
+                                        <p className="font-medium text-slate-700">
+                                          {currentScan.query.trim()
+                                            ? currentScan.query.trim()
+                                            : `Busca em ${CATEGORIES.find((c) => c.id === currentScan.category)?.label ?? 'Ofertas'}`}
+                                        </p>
+                                        <p className="mt-0.5 text-xs text-slate-500">
+                                          Preço ainda não registrado nesta sessão — consulte o menor valor atual no site.
+                                        </p>
+                                      </td>
+
+                                      <td className="px-4 py-3.5 align-top whitespace-nowrap">
+                                        <span className="block text-sm font-medium text-slate-800">
+                                          {s.storeName}
+                                        </span>
+                                        <span className="block font-mono text-xs text-slate-500">
+                                          {storeDef.domain}
+                                        </span>
+                                      </td>
+
+                                      <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
+                                        <span className="text-xs font-medium text-slate-500">
+                                          Consultar no site
+                                        </span>
+                                      </td>
+
+                                      <td className="px-4 py-3.5 text-right align-top whitespace-nowrap">
+                                        <span className="text-xs text-slate-400">—</span>
+                                      </td>
+
+                                      <td className="py-3.5 pl-4 pr-6 text-right align-top whitespace-nowrap">
+                                        <a
+                                          href={directHref}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          aria-label={`Consultar ${searchTerm} na ${s.storeName}`}
+                                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-900 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-100"
+                                        >
+                                          <span>Ver menor preço na {s.storeName}</span>
+                                          <ExternalLink className="h-3 w-3 shrink-0" />
+                                        </a>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
                           </tbody>
                         </table>
                       </div>
