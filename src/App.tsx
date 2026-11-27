@@ -3,7 +3,9 @@ import {
   Clock,
   Download,
   ExternalLink,
+  ListPlus,
   Menu,
+  Plus,
   Radar,
   RefreshCw,
   Search,
@@ -15,7 +17,16 @@ import { AnomalyDetailDrawer } from './components/AnomalyDetailDrawer.tsx';
 import { AuditPanel } from './components/AuditPanel.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { StoresDirectory } from './components/StoresDirectory.tsx';
-import { CATEGORIES, STORES } from './constants/stores.ts';
+import { CATEGORIES, STORES, buildFallbackStoreSearchUrl } from './constants/stores.ts';
+import {
+  analyzePriceObservation,
+  buildClientScanPayload,
+  buildComparatorUrls,
+  checkBackendAvailable,
+  detectStoreFromUrl,
+  parseBatchObservations,
+  parsePriceNumber,
+} from './services/priceAnalyzer.ts';
 import type {
   CategoryId,
   ProductAnomaly,
@@ -54,10 +65,21 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [minDiscountPercent, setMinDiscountPercent] = useState<number>(45);
 
-  // Scan execution state
+  // Scan execution & client-side mode state
+  const [backendAvailable, setBackendAvailable] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [currentScan, setCurrentScan] = useState<ScanResponsePayload | null>(null);
+
+  // Client-side observation entry state (works 100% static on GitHub Pages)
+  const [entryMode, setEntryMode] = useState<'single' | 'batch'>('single');
+  const [obsProductName, setObsProductName] = useState('');
+  const [obsStoreId, setObsStoreId] = useState<StoreId>('mercadolivre');
+  const [obsFoundPrice, setObsFoundPrice] = useState('');
+  const [obsMarketPrice, setObsMarketPrice] = useState('');
+  const [obsUrl, setObsUrl] = useState('');
+  const [obsBatchText, setObsBatchText] = useState('');
+  const [obsError, setObsError] = useState<string | null>(null);
 
   // Local manual history (persisted across sessions, strictly user-triggered)
   const [history, setHistory] = useState<ScanResponsePayload[]>(() => {
@@ -92,6 +114,10 @@ export default function App() {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
   useEffect(() => {
+    checkBackendAvailable().then(setBackendAvailable);
+  }, []);
+
+  useEffect(() => {
     try {
       localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
     } catch {
@@ -107,6 +133,17 @@ export default function App() {
     );
   }
 
+  function upsertScanIntoHistory(payload: ScanResponsePayload) {
+    setCurrentScan(payload);
+    setHistory((prev) => {
+      const exists = prev.some((h) => h.scanId === payload.scanId);
+      if (exists) {
+        return prev.map((h) => (h.scanId === payload.scanId ? payload : h));
+      }
+      return [payload, ...prev].slice(0, MAX_HISTORY_ENTRIES);
+    });
+  }
+
   async function executeManualScan(overrideStores?: StoreId[], overrideQuery?: string) {
     const storesToUse = overrideStores ?? selectedStores;
     const queryToUse = overrideQuery !== undefined ? overrideQuery : query;
@@ -116,6 +153,27 @@ export default function App() {
     setIsScanning(true);
     setScanError(null);
     setSelectedItemId(null);
+
+    if (!backendAvailable) {
+      const localScan = buildClientScanPayload({
+        stores: storesToUse,
+        category,
+        query: queryToUse.trim(),
+        minDiscountPercent,
+        items: [],
+      });
+      setObsStoreId(storesToUse[0]);
+      if (queryToUse.trim() && !obsProductName.trim()) {
+        setObsProductName(queryToUse.trim());
+      }
+      upsertScanIntoHistory(localScan);
+      setResultScope('anomalies');
+      setStoreFilter('all');
+      setSeverityFilter('all');
+      setTableSearch('');
+      setIsScanning(false);
+      return;
+    }
 
     try {
       const response = await fetch('/api/scan', {
@@ -149,7 +207,7 @@ export default function App() {
       }
 
       const payload = data as ScanResponsePayload;
-      setCurrentScan(payload);
+      upsertScanIntoHistory(payload);
       setResultScope(
         payload.anomalies.length === 0 && payload.references.length > 0
           ? 'references'
@@ -158,8 +216,6 @@ export default function App() {
       setStoreFilter('all');
       setSeverityFilter('all');
       setTableSearch('');
-
-      setHistory((prev) => [payload, ...prev].slice(0, MAX_HISTORY_ENTRIES));
     } catch (err: any) {
       setScanError(
         err?.message || 'Erro de conexão ao executar a varredura nas lojas.',
@@ -167,6 +223,93 @@ export default function App() {
     } finally {
       setIsScanning(false);
     }
+  }
+
+  function appendItemsToCurrentScan(newItems: ProductAnomaly[]) {
+    if (newItems.length === 0) return;
+    const baseStores =
+      currentScan?.storesScanned.map((s) => s.storeId) ??
+      (selectedStores.length > 0 ? selectedStores : [newItems[0].storeId]);
+
+    const existingItems = currentScan
+      ? [...currentScan.anomalies, ...currentScan.references]
+      : [];
+    const combined = [...newItems, ...existingItems];
+
+    const updated = buildClientScanPayload({
+      stores: baseStores,
+      category: currentScan?.category ?? category,
+      query: currentScan?.query ?? query,
+      minDiscountPercent: currentScan?.minDiscountPercent ?? minDiscountPercent,
+      items: combined,
+    });
+
+    const finalScan: ScanResponsePayload = currentScan
+      ? { ...updated, scanId: currentScan.scanId, scannedAt: currentScan.scannedAt }
+      : updated;
+
+    upsertScanIntoHistory(finalScan);
+    if (finalScan.anomalies.length === 0 && finalScan.references.length > 0) {
+      setResultScope('references');
+    } else {
+      setResultScope('anomalies');
+    }
+  }
+
+  function handleAddSingleObservation(e: FormEvent) {
+    e.preventDefault();
+    setObsError(null);
+
+    const found = parsePriceNumber(obsFoundPrice);
+    const market = parsePriceNumber(obsMarketPrice);
+    if (!obsProductName.trim() || found <= 0 || market <= 0) {
+      setObsError('Preencha o nome do produto, o preço encontrado e a média de mercado.');
+      return;
+    }
+
+    const detected = obsUrl.trim() ? detectStoreFromUrl(obsUrl.trim()) : null;
+    const item = analyzePriceObservation({
+      productName: obsProductName.trim(),
+      storeId: detected?.id ?? obsStoreId,
+      category,
+      foundPrice: found,
+      marketAveragePrice: market,
+      productUrl: obsUrl.trim(),
+      minDiscountPercent,
+    });
+
+    if (!item) {
+      setObsError('Não foi possível calcular o desvio com os valores informados.');
+      return;
+    }
+
+    appendItemsToCurrentScan([item]);
+    setObsProductName('');
+    setObsFoundPrice('');
+    setObsMarketPrice('');
+    setObsUrl('');
+  }
+
+  function handleAddBatchObservations(e: FormEvent) {
+    e.preventDefault();
+    setObsError(null);
+
+    const parsedItems = parseBatchObservations(
+      obsBatchText,
+      obsStoreId,
+      category,
+      minDiscountPercent,
+    );
+
+    if (parsedItems.length === 0) {
+      setObsError(
+        'Nenhuma linha válida encontrada. Use: Produto | Loja | Preço Encontrado | Média Mercado | Link (opcional)',
+      );
+      return;
+    }
+
+    appendItemsToCurrentScan(parsedItems);
+    setObsBatchText('');
   }
 
   function handleFormSubmit(e: FormEvent) {
@@ -438,7 +581,11 @@ export default function App() {
               >
                 <Radar className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  {isScanning ? 'Varrendo Lojas...' : 'Iniciar Varredura Manual'}
+                  {isScanning
+                    ? 'Varrendo Lojas...'
+                    : backendAvailable
+                      ? 'Iniciar Varredura Manual'
+                      : 'Abrir Painel de Varredura'}
                 </span>
               </button>
             )}
@@ -582,7 +729,9 @@ export default function App() {
 
                 <div className="mt-5 flex flex-col justify-between gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
                   <p className="text-xs text-slate-500">
-                    Compara preços encontrados nos sites com a média atual de mercado no Brasil e sinaliza possíveis bugs de valor.
+                    {backendAvailable
+                      ? 'Compara preços encontrados nos sites com a média atual de mercado no Brasil e sinaliza possíveis bugs de valor.'
+                      : 'Gera links diretos para busca nas lojas e analisa os preços observados diretamente no navegador (100% client-side).'}
                   </p>
                   <button
                     type="submit"
@@ -593,11 +742,231 @@ export default function App() {
                     <span>
                       {isScanning
                         ? 'Executando Varredura na Web...'
-                        : 'Iniciar Varredura Manual'}
+                        : backendAvailable
+                          ? 'Iniciar Varredura Manual'
+                          : 'Abrir Painel de Varredura'}
                     </span>
                   </button>
                 </div>
               </form>
+
+              {/* Client-side Store Search Launcher & Direct Price Analyzer */}
+              <div className="rounded-lg border border-slate-200 bg-white p-6">
+                <div className="flex flex-col justify-between gap-3 border-b border-slate-100 pb-4 sm:flex-row sm:items-center">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">
+                      Registrar e Analisar Oferta no Navegador
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      Consulte as lojas selecionadas pelos atalhos abaixo e lance os preços encontrados para detectar bugs automaticamente e salvar no histórico local.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 self-start">
+                    <button
+                      type="button"
+                      onClick={() => setEntryMode('single')}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                        entryMode === 'single'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Item Único
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEntryMode('batch')}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                        entryMode === 'batch'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Importar em Lote
+                    </button>
+                  </div>
+                </div>
+
+                {/* Direct Links to Selected Stores & Price Comparators */}
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-slate-600">
+                    Abrir busca direta:
+                  </span>
+                  {STORES.filter((s) => selectedStores.includes(s.id)).map((store) => {
+                    const searchTerm =
+                      query.trim() ||
+                      CATEGORIES.find((c) => c.id === category)?.label ||
+                      'ofertas';
+                    const href = query.trim()
+                      ? buildFallbackStoreSearchUrl(store.id, query.trim())
+                      : `https://www.${store.domain}`;
+                    return (
+                      <a
+                        key={store.id}
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`Abrir ${searchTerm} na ${store.name}`}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800"
+                      >
+                        <span>{store.name}</span>
+                        <ExternalLink className="h-3 w-3 text-slate-400" />
+                      </a>
+                    );
+                  })}
+                  {buildComparatorUrls(
+                    query.trim() ||
+                      CATEGORIES.find((c) => c.id === category)?.keywords ||
+                      'ofertas',
+                  ).map((comp) => (
+                    <a
+                      key={comp.name}
+                      href={comp.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50/70 px-2.5 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100"
+                    >
+                      <span>{comp.name}</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  ))}
+                </div>
+
+                {entryMode === 'single' ? (
+                  <form
+                    onSubmit={handleAddSingleObservation}
+                    className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-12"
+                  >
+                    <div className="md:col-span-4">
+                      <label
+                        htmlFor="obs-product"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Produto encontrado
+                      </label>
+                      <input
+                        id="obs-product"
+                        type="text"
+                        value={obsProductName}
+                        onChange={(e) => setObsProductName(e.target.value)}
+                        placeholder="Ex: Placa de Vídeo RTX 4070"
+                        className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label
+                        htmlFor="obs-store"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Loja
+                      </label>
+                      <select
+                        id="obs-store"
+                        value={obsStoreId}
+                        onChange={(e) => setObsStoreId(e.target.value as StoreId)}
+                        className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                      >
+                        {STORES.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label
+                        htmlFor="obs-found-price"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Preço visto (R$)
+                      </label>
+                      <input
+                        id="obs-found-price"
+                        type="text"
+                        inputMode="decimal"
+                        value={obsFoundPrice}
+                        onChange={(e) => setObsFoundPrice(e.target.value)}
+                        placeholder="Ex: 1.499,90"
+                        className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label
+                        htmlFor="obs-market-price"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Média mercado (R$)
+                      </label>
+                      <input
+                        id="obs-market-price"
+                        type="text"
+                        inputMode="decimal"
+                        value={obsMarketPrice}
+                        onChange={(e) => setObsMarketPrice(e.target.value)}
+                        placeholder="Ex: 3.899,00"
+                        className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div className="md:col-span-2 flex items-end">
+                      <button
+                        type="submit"
+                        className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-medium text-white whitespace-nowrap transition-colors hover:bg-slate-800"
+                      >
+                        <Plus className="h-3.5 w-3.5 shrink-0" />
+                        <span>Analisar Item</span>
+                      </button>
+                    </div>
+
+                    <div className="md:col-span-12">
+                      <input
+                        type="url"
+                        value={obsUrl}
+                        onChange={(e) => setObsUrl(e.target.value)}
+                        placeholder="Link direto do anúncio (opcional — ex: https://www.kabum.com.br/produto/...)"
+                        aria-label="Link direto do anúncio"
+                        className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleAddBatchObservations} className="mt-4 space-y-3">
+                    <textarea
+                      rows={4}
+                      value={obsBatchText}
+                      onChange={(e) => setObsBatchText(e.target.value)}
+                      placeholder={
+                        'Cole uma oferta por linha no formato:\nNotebook Gamer RTX 4060 | Kabum | 2999.90 | 5899.00 | https://www.kabum.com.br/...\nSmart TV 55 4K | Magalu | 1299.00 | 2699.00'
+                      }
+                      className="w-full rounded-lg border border-slate-300 bg-white p-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-slate-500">
+                        Formato: Produto | Loja | Preço Visto | Média Mercado | Link (opcional)
+                      </span>
+                      <button
+                        type="submit"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-medium text-white transition-colors hover:bg-slate-800"
+                      >
+                        <ListPlus className="h-3.5 w-3.5 shrink-0" />
+                        <span>Analisar Lista</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {obsError && (
+                  <p className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    {obsError}
+                  </p>
+                )}
+              </div>
 
               {/* Error Banner */}
               {scanError && (
@@ -659,7 +1028,7 @@ export default function App() {
                     Pronto para sua varredura manual
                   </h2>
                   <p className="mx-auto mt-1.5 max-w-xl text-sm leading-relaxed text-slate-600">
-                    Quando quiser verificar preços — de manhã, à tarde ou à noite — selecione as lojas desejadas acima e clique no botão para buscar valores muito abaixo do mercado.
+                    Selecione as lojas acima, abra os atalhos diretos para conferir ofertas ou registre os preços encontrados no painel acima para identificar possíveis bugs de preço localmente.
                   </p>
                   <div className="mx-auto mt-6 grid max-w-2xl grid-cols-1 gap-4 border-t border-slate-100 pt-6 text-left sm:grid-cols-3">
                     <div>
@@ -1037,7 +1406,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'audit' && <AuditPanel />}
+          {activeTab === 'audit' && <AuditPanel backendAvailable={backendAvailable} />}
 
           {activeTab === 'history' && (
             <HistoryView
