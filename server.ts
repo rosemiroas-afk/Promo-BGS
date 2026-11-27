@@ -137,6 +137,7 @@ async function scanSingleStore(
   category: CategoryId,
   query: string,
   minDiscountPercent: number,
+  maxTargetPrice?: number,
 ): Promise<{
   summary: StoreScanSummary;
   anomalies: ProductAnomaly[];
@@ -147,8 +148,14 @@ async function scanSingleStore(
   const todayStr = new Date().toISOString().slice(0, 10);
 
   const targetFocus = query.trim()
-    ? `Produto específico pesquisado pelo usuário: "${query.trim()}". Busque ofertas reais desse produto (ou modelos equivalentes exatos) na loja ${store.name} (${store.domain}) e compare com o preço médio de mercado no Brasil.`
-    : `Categoria foco: ${categoryObj.label} (${categoryObj.keywords}). Busque ofertas recentes, quedas bruscas de preço, possíveis bugs/erros de digitação de preço ou promoções muito abaixo da média na loja ${store.name} (${store.domain}), consultando também rastreadores de ofertas brasileiros (como Pelando, Promobit, Zoom, Buscapé) para ofertas ativas nessa loja.`;
+    ? `Produto ou código pesquisado pelo usuário: "${query.trim()}". Busque preços atuais desse produto na loja ${store.name} (${store.domain}) e compare com a média de mercado no Brasil.${
+        maxTargetPrice
+          ? ` O usuário definiu um Valor Máximo Alvo de R$ ${maxTargetPrice.toFixed(2)}. Retorne ofertas com preço igual ou abaixo desse alvo e também o menor preço atual disponível na loja caso esteja acima.`
+          : ''
+      }`
+    : `Categoria foco: ${categoryObj.label} (${categoryObj.keywords}). Busque ofertas recentes, menores preços reais e possíveis bugs de preço na loja ${store.name} (${store.domain})${
+        maxTargetPrice ? ` com foco em itens até R$ ${maxTargetPrice.toFixed(2)}` : ''
+      }.`;
 
   const prompt = `Você é um analista de preços do varejo brasileiro (data de referência: ${todayStr}).
 Execute pesquisas reais na web via Google Search para verificar preços atuais na loja "${store.name}" (domínio ${store.domain}).
@@ -160,9 +167,13 @@ REGRAS ESTRITAS:
 2. Para cada produto relevante encontrado na loja ${store.name}, informe:
    - "foundPrice": preço à vista/atual em Reais (número decimal, ex: 1899.90) encontrado na ${store.name}.
    - "marketAveragePrice": preço médio normal de mercado no Brasil em Reais (número decimal, ex: 3499.00) verificado em outras lojas ou histórico (Zoom/Buscapé).
-   - Inclua itens com desconto expressivo (especialmente >= ${minDiscountPercent}% abaixo do mercado) e também os menores preços reais encontrados (pelo menos 15% abaixo da média) se não houver bugs extremos no momento.
-   - "reason": explicação objetiva em português (ex: "Possível erro de digitação/vírgula", "Valor 52% abaixo da média histórica de R$ 3.499", "Oferta relâmpago muito abaixo dos concorrentes").
-   - "riskNotes": alerta prático de verificação manual (ex: "Conferir se o vendedor é oficial ou marketplace terceiro", "Verificar se não é produto usado/reembalado ou apenas acessório").
+   - ${
+     maxTargetPrice
+       ? `Inclua itens com preço igual ou abaixo de R$ ${maxTargetPrice.toFixed(2)} e também os menores preços reais encontrados na loja.`
+       : `Inclua itens com desconto expressivo (especialmente >= ${minDiscountPercent}% abaixo do mercado) e também os menores preços reais encontrados.`
+   }
+   - "reason": explicação objetiva em português.
+   - "riskNotes": alerta prático de verificação manual.
    - "productUrl": URL real da oferta na ${store.domain} ou fonte real encontrada na busca (se não tiver o link direto do produto, deixe string vazia "").
    - "sellerInfo": vendido/entregue por quem (se visível na busca, senão "${store.name} / Verificar anúncio").
    - "confidence": "alta" se o preço e anúncio direto da loja apareceram claramente na busca, ou "media" se veio de agregador/comparador.
@@ -175,7 +186,7 @@ Responda EXCLUSIVAMENTE com um JSON válido neste formato (sem texto antes ou de
       "category": "Categoria",
       "foundPrice": 1299.90,
       "marketAveragePrice": 2899.00,
-      "reason": "Motivo do desvio de preço",
+      "reason": "Motivo do preço",
       "riskNotes": "Cuidados ao verificar manualmente",
       "productUrl": "https://...",
       "sellerInfo": "Vendido por ...",
@@ -207,14 +218,19 @@ Responda EXCLUSIVAMENTE com um JSON válido neste formato (sem texto antes ou de
       if (!productName) continue;
 
       const foundPrice = parsePriceNumber(item.foundPrice);
-      const marketAveragePrice = parsePriceNumber(item.marketAveragePrice);
+      const rawMarket = parsePriceNumber(item.marketAveragePrice);
+      const marketAveragePrice = rawMarket > 0 ? rawMarket : maxTargetPrice || foundPrice;
 
-      if (foundPrice <= 0 || marketAveragePrice <= 0 || foundPrice >= marketAveragePrice) {
+      if (foundPrice <= 0) {
         continue;
       }
 
-      const discountPercent = Math.round(((marketAveragePrice - foundPrice) / marketAveragePrice) * 100);
-      if (discountPercent < 10 || discountPercent > 98) {
+      const discountPercent =
+        marketAveragePrice > 0
+          ? Math.round(((marketAveragePrice - foundPrice) / marketAveragePrice) * 100)
+          : 0;
+
+      if (!maxTargetPrice && (foundPrice >= marketAveragePrice || discountPercent < 10 || discountPercent > 98)) {
         continue;
       }
 
@@ -225,16 +241,17 @@ Responda EXCLUSIVAMENTE com um JSON válido neste formato (sem texto antes ou de
         ? rawUrl
         : buildFallbackStoreSearchUrl(store.id, productName);
 
-      // Attach store-matching or general grounding sources
       const matchingSources = sources.filter((s) =>
         s.url.toLowerCase().includes(store.domain),
       );
       const itemSources = (matchingSources.length > 0 ? matchingSources : sources).slice(0, 4);
 
-      const severity =
+      const withinTarget = maxTargetPrice ? foundPrice <= maxTargetPrice : discountPercent >= minDiscountPercent;
+
+      const severity: ProductAnomaly['severity'] =
         discountPercent >= 60
           ? 'bug_provavel'
-          : discountPercent >= minDiscountPercent
+          : withinTarget
             ? 'abaixo_mercado'
             : 'referencia';
 
@@ -255,7 +272,11 @@ Responda EXCLUSIVAMENTE com um JSON válido neste formato (sem texto antes ou de
         reason:
           typeof item.reason === 'string' && item.reason.trim()
             ? item.reason.trim()
-            : `Valor ${discountPercent}% abaixo da média estimada de mercado.`,
+            : maxTargetPrice
+              ? withinTarget
+                ? `Dentro do Valor Máximo Alvo (R$ ${maxTargetPrice.toFixed(2)}).`
+                : `Acima do Valor Máximo Alvo (R$ ${maxTargetPrice.toFixed(2)}).`
+              : `Valor ${discountPercent}% abaixo da média estimada de mercado.`,
         riskNotes:
           typeof item.riskNotes === 'string' && item.riskNotes.trim()
             ? item.riskNotes.trim()
@@ -271,7 +292,7 @@ Responda EXCLUSIVAMENTE com um JSON válido neste formato (sem texto antes ou de
         verificationStatus: 'pendente',
       };
 
-      if (discountPercent >= minDiscountPercent) {
+      if (withinTarget) {
         anomalies.push(anomalyObj);
       } else {
         references.push(anomalyObj);
@@ -344,7 +365,7 @@ async function startServer() {
 
       // Run all selected stores in parallel for fast manual sweep
       const storeTasks = requestedStores.map((storeId) =>
-        scanSingleStore(ai, STORE_MAP[storeId], category, query, minDiscountPercent),
+        scanSingleStore(ai, STORE_MAP[storeId], category, query, minDiscountPercent, maxTargetPrice),
       );
 
       const settled = await Promise.all(storeTasks);

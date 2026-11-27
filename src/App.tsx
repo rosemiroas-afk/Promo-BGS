@@ -172,6 +172,35 @@ export default function App() {
     });
   }
 
+  function runClientScan(storesToUse: StoreId[], queryToUse: string, parsedTarget: number) {
+    const mergedMap = new Map<string, ProductAnomaly>();
+    for (const item of observedPool) {
+      mergedMap.set(item.id, item);
+    }
+    if (currentScan) {
+      for (const item of [...currentScan.anomalies, ...currentScan.references]) {
+        mergedMap.set(item.id, item);
+      }
+    }
+
+    const localScan = buildClientScanPayload({
+      stores: storesToUse,
+      category,
+      query: queryToUse.trim(),
+      maxTargetPrice: parsedTarget,
+      items: Array.from(mergedMap.values()),
+    });
+
+    setObsStoreId(storesToUse[0]);
+    if (queryToUse.trim() && !obsProductName.trim()) {
+      setObsProductName(queryToUse.trim());
+    }
+    upsertScanIntoHistory(localScan);
+    setStoreFilter('all');
+    setSeverityFilter('all');
+    setTableSearch('');
+  }
+
   async function executeManualScan(overrideStores?: StoreId[], overrideQuery?: string) {
     const storesToUse = overrideStores ?? selectedStores;
     const queryToUse = overrideQuery !== undefined ? overrideQuery : query;
@@ -189,40 +218,19 @@ export default function App() {
     setSelectedItemId(null);
 
     if (!backendAvailable) {
-      const mergedMap = new Map<string, ProductAnomaly>();
-      for (const item of observedPool) {
-        mergedMap.set(item.id, item);
-      }
-      if (currentScan) {
-        for (const item of [...currentScan.anomalies, ...currentScan.references]) {
-          mergedMap.set(item.id, item);
-        }
-      }
-
-      const localScan = buildClientScanPayload({
-        stores: storesToUse,
-        category,
-        query: queryToUse.trim(),
-        maxTargetPrice: parsedTarget,
-        items: Array.from(mergedMap.values()),
-      });
-
-      setObsStoreId(storesToUse[0]);
-      if (queryToUse.trim() && !obsProductName.trim()) {
-        setObsProductName(queryToUse.trim());
-      }
-      upsertScanIntoHistory(localScan);
-      setStoreFilter('all');
-      setSeverityFilter('all');
-      setTableSearch('');
+      runClientScan(storesToUse, queryToUse, parsedTarget);
       setIsScanning(false);
       return;
     }
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
 
     try {
       const response = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           stores: storesToUse,
           category,
@@ -231,23 +239,27 @@ export default function App() {
         }),
       });
 
+      const contentType = response.headers.get('content-type') || '';
       const rawText = await response.text();
       let data: any = null;
-      try {
-        data = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        data = null;
+      if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+        try {
+          data = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          data = null;
+        }
       }
 
-      if (!response.ok) {
-        throw new Error(
-          data?.error ||
-            'Servidor de varredura indisponível. Verifique se o backend Node.js está em execução.',
-        );
-      }
-
-      if (!data || !Array.isArray(data.anomalies)) {
-        throw new Error('Resposta inválida recebida do servidor de varredura.');
+      if (
+        !response.ok ||
+        !data ||
+        !Array.isArray(data.anomalies) ||
+        !Array.isArray(data.references) ||
+        !Array.isArray(data.storesScanned)
+      ) {
+        setBackendAvailable(false);
+        runClientScan(storesToUse, queryToUse, parsedTarget);
+        return;
       }
 
       const payload = data as ScanResponsePayload;
@@ -262,11 +274,11 @@ export default function App() {
       setStoreFilter('all');
       setSeverityFilter('all');
       setTableSearch('');
-    } catch (err: any) {
-      setScanError(
-        err?.message || 'Erro de conexão ao executar a varredura nas lojas.',
-      );
+    } catch {
+      setBackendAvailable(false);
+      runClientScan(storesToUse, queryToUse, parsedTarget);
     } finally {
+      window.clearTimeout(timeoutId);
       setIsScanning(false);
     }
   }

@@ -117,20 +117,21 @@ export function AuditPanel({ backendAvailable = false }: AuditPanelProps) {
         }),
       });
 
+      const contentType = response.headers.get('content-type') || '';
       const rawText = await response.text();
       let data: any = null;
-      try {
-        data = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        data = null;
+      if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+        try {
+          data = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          data = null;
+        }
       }
 
-      if (!response.ok) {
-        throw new Error(data?.error || 'Não foi possível verificar o produto.');
-      }
-
-      if (!data || !data.productName) {
-        throw new Error('Resposta inválida recebida na auditoria.');
+      if (!response.ok || !data || !data.productName) {
+        throw new Error(
+          'Informe pelo menos um preço de referência ou concorrente acima para calcular a auditoria diretamente no navegador.',
+        );
       }
 
       const payload = data as VerifyProductResponse;
